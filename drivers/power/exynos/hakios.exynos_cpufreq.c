@@ -167,6 +167,7 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p12714_policy.h"
 #include "hakios.p152_policy.h"
 #include "hakios.p1546_policy.h"
+#include "hakios.p1592_thermal.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -962,6 +963,27 @@ static int p1566_bg_stats(__unused struct sysctl_oid *o,__unused void *a,__unuse
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1566_bg_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1566_bg_stats,"A","Read-only background accounting and governor decisions");
+static struct p1592_therm_state p1592_therm;
+static struct p1592_idle_park_state p1592_park;
+static unsigned p1592_pub_lvl,p1592_pub_parks,p1592_pub_unparks,p1592_pub_trips,p1592_pub_releases,p1592_pub_big_rec=SCION_BIG_CORES;
+static uint32_t p1592_pub_lit_floor=1053000u;
+static void cores_set(uint32_t cores, uint64_t now);
+static int p1592_thermal_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    if(req->newptr)return EPERM;
+    unsigned lvl=__atomic_load_n(&p1592_pub_lvl,__ATOMIC_RELAXED);
+    char out[288];
+    snprintf(out,sizeof(out),"version=1 enabled=%u lit_floor_khz=%u big_rec=%u therm_lvl=%u big_cap_khz=%u lit_cap_khz=%u park_count=%u unpark_count=%u therm_trips=%u therm_releases=%u scope=p1592_idle_thermal_policy",
+        (unsigned)(p1463_repair_boot && p1568_on),
+        __atomic_load_n(&p1592_pub_lit_floor,__ATOMIC_RELAXED),
+        __atomic_load_n(&p1592_pub_big_rec,__ATOMIC_RELAXED),lvl,
+        p1592_therm_big_cap_khz(lvl),p1592_therm_lit_cap_khz(lvl),
+        __atomic_load_n(&p1592_pub_parks,__ATOMIC_RELAXED),
+        __atomic_load_n(&p1592_pub_unparks,__ATOMIC_RELAXED),
+        __atomic_load_n(&p1592_pub_trips,__ATOMIC_RELAXED),
+        __atomic_load_n(&p1592_pub_releases,__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1592_thermal_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1592_thermal_stats,"A","P1592 static-idle floor, BIG soft-park and early thermal ceiling");
 extern uint64_t hakios_p1568_shadow_reason(unsigned which);
 static int p1568_span_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(req->newptr)return EPERM;
@@ -1388,6 +1410,11 @@ ceiling_now(struct cluster *c)
         max=p1571_early_cap(max,1,1,ns/NSEC_PER_MSEC);
         max=p1587_poster_cap(max,1,1,ns/NSEC_PER_MSEC);
     }
+    if(p1463_repair_boot && p1568_on){
+        unsigned p92_lvl=__atomic_load_n(&p1592_pub_lvl,__ATOMIC_RELAXED);
+        uint32_t p92_cap=c==&clusters[1]?p1592_therm_big_cap_khz(p92_lvl):p1592_therm_lit_cap_khz(p92_lvl);
+        if(p92_cap)max=MIN(max,p92_cap);
+    }
 	if(c==&clusters[0] && p1279_profile){
         uint32_t requested=c->levels[level_at_most(c,max)];
         max=p14_attainable(requested,1);
@@ -1689,6 +1716,13 @@ ramp_raise(uint64_t now)
 static void
 boost(uint64_t now)
 {
+	if (p1463_repair_boot && p1568_on && big_cores < SCION_BIG_CORES &&
+	    (interactive(now) || __atomic_load_n(&fingers, __ATOMIC_ACQUIRE) != 0)) {
+		p1592_idle_force_unpark(&p1592_park);
+		cores_set(SCION_BIG_CORES, now);
+		__atomic_store_n(&p1592_pub_unparks, p1592_park.unparks, __ATOMIC_RELAXED);
+		__atomic_store_n(&p1592_pub_big_rec, big_cores, __ATOMIC_RELAXED);
+	}
 	for (int i = 0; i < 2; i++) {
 		struct cluster *c = &clusters[i];
 		uint32_t floor = boost_floor(c, now);
@@ -1710,6 +1744,10 @@ boost(uint64_t now)
 static bool
 boost_due(uint64_t now)
 {
+	if (p1463_repair_boot && p1568_on && big_cores < SCION_BIG_CORES &&
+	    (interactive(now) || __atomic_load_n(&fingers, __ATOMIC_ACQUIRE) != 0)) {
+		return true;
+	}
 	for (int i = 0; i < 2; i++) {
 		struct cluster *c = &clusters[i];
 
@@ -2072,7 +2110,21 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 		dev_state_update(now);
 		uint32_t stock_cores=gov_policy != 3 || !temp_fresh(c) || !scion_temp_ok(mc, 0) || c->thermal != 0 ? SCION_BIG_CORES :
 		    scion_cores(&park, &scion_soc, big_cores, c->core_load, clusters[0].load, c->cur, mc, window);
+		if (p1463_repair_boot && p1568_on && gov_policy == 2) {
+		    uint64_t p92_last = MAX(__atomic_load_n(&frame_last, __ATOMIC_ACQUIRE), __atomic_load_n(&touch_last, __ATOMIC_ACQUIRE));
+		    uint64_t p92_qns = 0;
+		    if (p92_last && now >= p92_last) absolutetime_to_nanoseconds(now - p92_last, &p92_qns);
+		    else if (!p92_last) absolutetime_to_nanoseconds(now, &p92_qns);
+		    bool p92_ok = __atomic_load_n(&p152_start_done, __ATOMIC_ACQUIRE) != 0 &&
+		        !p124_cpu_active(now) && !hakios_p127_mode() && !p1533_busy() && !p1277_auto_blocks();
+		    stock_cores = p1592_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
+		        __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
+		        clusters[0].load, c->sum_now, stock_cores);
+		    __atomic_store_n(&p1592_pub_parks, p1592_park.parks, __ATOMIC_RELAXED);
+		    __atomic_store_n(&p1592_pub_unparks, p1592_park.unparks, __ATOMIC_RELAXED);
+		}
 		cores_set(p1274_cores(stock_cores,now), now);
+		__atomic_store_n(&p1592_pub_big_rec, big_cores, __ATOMIC_RELAXED);
 		if (gov_policy == 4) {
 			uint32_t late = __atomic_exchange_n(&frames_late, 0, __ATOMIC_RELAXED);
 			uint32_t on_time = __atomic_exchange_n(&frames_on_time, 0, __ATOMIC_RELAXED);
@@ -2123,6 +2175,12 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 	if(c==&clusters[0] && P127_FLOOR(p127)){
 	    if(p127_floor_safe(p127)){floor=p127_floor_khz(p127);hakios_p127_metric(3,0,1);}
 	    else hakios_p127_metric(3,1,1);
+	}
+	if(c==&clusters[0]){
+	    floor=p1592_little_idle_floor(floor,p1463_repair_boot && p1568_on && gov_policy==2,
+	        __atomic_load_n(&p152_start_done,__ATOMIC_ACQUIRE)!=0,hakios_p124_ufs_safe(),
+	        p13_ufs_block_floor(),trial!=0 || p127!=0 || p1533_busy() || p1277_auto_blocks());
+	    __atomic_store_n(&p1592_pub_lit_floor,floor,__ATOMIC_RELAXED);
 	}
     /* P1566 changes only the rate input, not the safety/load/parking state.
      * Unknown CPU accounting, any real interactive floor or floor experiment
@@ -3079,6 +3137,12 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			last_second = now;
 			cool(&clusters[0]);
 			cool(&clusters[1]);
+			if (p1463_repair_boot && p1568_on) {
+				unsigned p92_lvl = p1592_therm_step(&p1592_therm, true, hakios_thermal_max_mc());
+				__atomic_store_n(&p1592_pub_lvl, p92_lvl, __ATOMIC_RELAXED);
+				__atomic_store_n(&p1592_pub_trips, p1592_therm.trips, __ATOMIC_RELAXED);
+				__atomic_store_n(&p1592_pub_releases, p1592_therm.releases, __ATOMIC_RELAXED);
+			}
 			ocp_poll();
 			p125_guard(); /* only revokes read-only probe, no DVFS override */
 			p126_guard(); /* bounded driver trials, never changes CPU/GPU policy */

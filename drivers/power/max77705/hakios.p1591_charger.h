@@ -135,4 +135,42 @@ static inline unsigned *p1591_irq_block_slot(void){
     static unsigned blocked;
     return &blocked;
 }
+/* P1592 thermal hysteresis re-arm for 900mA input lease:
+ * Only after a verified thermal-only rollback (guard==64), require sustained
+ * SoC <= 64 C, battery <= 37 C and healthy AICL for 15 s (capped at 16/boot). */
+enum {
+    P1592_CHG_TRIP_MC = 70000,
+    P1592_CHG_REARM_SOC_MC = 64000,
+    P1592_CHG_REARM_BATT_DC = 3700,
+    P1592_CHG_REARM_HOLD_MS = 15000u,
+    P1592_CHG_REARM_MAX = 16u
+};
+struct p1592_chg_hyst {
+    uint64_t cool_since_ms;
+    unsigned rearms;
+};
+static inline bool p1592_chg_hyst_should_rearm(struct p1592_chg_hyst *s,
+        uint64_t now_ms, bool thermal_only_rollback,
+        int hottest_mc, int batt_dc, bool aicl_ok, bool temp_valid) {
+    if (!thermal_only_rollback || s->rearms >= P1592_CHG_REARM_MAX) {
+        s->cool_since_ms = 0;
+        return false;
+    }
+    bool cool = temp_valid && aicl_ok &&
+        hottest_mc >= 1000 && hottest_mc <= P1592_CHG_REARM_SOC_MC &&
+        batt_dc >= 1000 && batt_dc <= P1592_CHG_REARM_BATT_DC;
+    if (!cool) {
+        s->cool_since_ms = 0;
+        return false;
+    }
+    if (!s->cool_since_ms || now_ms < s->cool_since_ms) {
+        s->cool_since_ms = now_ms ? now_ms : 1u;
+        return false;
+    }
+    if (now_ms - s->cool_since_ms < P1592_CHG_REARM_HOLD_MS)
+        return false;
+    s->cool_since_ms = 0;
+    s->rearms++;
+    return true;
+}
 #endif

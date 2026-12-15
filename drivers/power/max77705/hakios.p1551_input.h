@@ -8,6 +8,7 @@
 static bool p1556_input_profile,p1558_input_profile,p1559_input_profile,p1562_input_profile;
 static unsigned p1559_audit_battery_reason;
 static unsigned p1556_renewals,p1556_detail,p1556_sessions;
+static struct p1592_chg_hyst p1592_chg_hyst_st;
 static bool p1551_used,p1551_active,p1551_raised,p1551_rollback_attempted,p1551_rollback_verified,p1551_fault;
 static unsigned p1551_guard,p1551_stable,p1551_ma;
 static uint64_t p1551_candidate_epoch,p1551_candidate_usb,p1551_lease_usb,p1551_deadline_at,p1551_pub,p1551_last_monitor,p1551_battery_at,p1551_pub_at,p1551_seq;
@@ -38,7 +39,7 @@ static unsigned p1551_check(const struct p1549_snapshot *x,uint8_t c12,bool c12_
         if(p1553_input_profile && !(p1591_input_profile?p1591_irq_generation():p1553_irq_generation()))why|=256u;
     }else if(!c12_ok || (c12&0x60u)!=0x20u)why|=32u;
     int hottest=hakios_thermal_max_mc();
-    if(!hakios_p152_ready() || hakios_p152_state()!=0 || hottest<1000 || hottest>=67000)why|=64u;
+    if(!hakios_p152_ready() || hakios_p152_state()!=0 || hottest<1000 || (p1591_input_profile?(hottest>=P1592_CHG_TRIP_MC):(hottest>=67000)))why|=64u;
     if(p1549_st.terminal || p1549_st.io_fault || p1549_st.expired || p1549_st.hot ||
        p1549_st.cold || p1549_st.owned_off || !(x->i.c00&1u))why|=128u;
     if(!p1549_last_kick || x->i.seconds<p1549_last_kick || x->i.seconds-p1549_last_kick>30u)why|=256u;
@@ -128,7 +129,32 @@ static void p1551_try(const struct hakios_battery_state *b,bool battery_ok){
         p1551_stable=0;p1551_candidate_epoch=0;p1551_guard=2u;
         p1551_ma=p142_input_ma(x.i.c09);
         __atomic_fetch_add(&p1556_sessions,1,__ATOMIC_RELAXED);
+        p1592_chg_hyst_st.cool_since_ms=0;
         p1551_publish();
+    }
+    if(p1591_input_profile){
+        uint64_t now_ns=0;
+        absolutetime_to_nanoseconds(mach_absolute_time(),&now_ns);
+        bool therm_only=p1551_used && !p1551_active && !p1551_fault &&
+            p1551_rollback_verified && p1551_guard==64u &&
+            !p1549_st.terminal && !p1549_st.io_fault && !p1549_st.expired &&
+            !p1549_st.hot && !p1549_st.cold && !p1549_st.owned_off &&
+            p1549_st.attached && x.i.valid && x.cc_valid &&
+            p1591_cc1_ok_vbus(x.cc1) &&
+            !p1553_lifecycle.por_edges && !p1553_lifecycle.invalid &&
+            !__atomic_load_n(p1591_irq_block_slot(),__ATOMIC_ACQUIRE) &&
+            hakios_p152_ready() && hakios_p152_state()==0;
+        int hottest_rearm=hakios_thermal_max_mc();
+        if(p1592_chg_hyst_should_rearm(&p1592_chg_hyst_st,now_ns/NSEC_PER_MSEC,
+           therm_only,hottest_rearm,x.i.temp,(x.i.ok&0x80u)!=0,x.i.temp_valid)){
+            p1551_used=p1551_raised=p1551_rollback_attempted=p1551_rollback_verified=false;
+            p1551_stable=0;p1551_candidate_epoch=0;p1551_guard=256u;
+            p1551_ma=p142_input_ma(x.i.c09);
+            __atomic_fetch_add(&p1556_sessions,1,__ATOMIC_RELAXED);
+            say("p1592-charger: thermal hysteresis rearm=%u soc_mc=%d batt_dc=%d input_ma=%u\n",
+                p1592_chg_hyst_st.rearms,hottest_rearm,x.i.temp,p1551_ma);
+            p1551_publish();
+        }
     }
     if(p1551_used || p1551_fault)return;
     uint8_t c12=0;bool c12_ok=read8(CHARGER,0xc3,&c12)==0;
@@ -286,12 +312,12 @@ static int p1591_charger_stats(__unused struct sysctl_oid *o,__unused void *a,__
     if(req->newptr)return EPERM;
     uint64_t v=__atomic_load_n(&p1551_pub,__ATOMIC_SEQ_CST);
     char out[288];
-    snprintf(out,sizeof(out),"version=1 enabled=%u vsafe0v_fix=1 sink_pd19_wdt=1 irq_block=%u input_ma=%u active=%u raised=%u rollback_verified=%u fault=%u guard=%u path=%u scope=p1591_vsafe0v_cdp_input_lease",
+    snprintf(out,sizeof(out),"version=1 enabled=%u vsafe0v_fix=1 sink_pd19_wdt=1 irq_block=%u input_ma=%u active=%u raised=%u rollback_verified=%u fault=%u guard=%u path=%u rearms=%u scope=p1591_vsafe0v_cdp_input_lease",
         p1591_input_profile && __atomic_load_n(&p1549_enabled,__ATOMIC_ACQUIRE),
         __atomic_load_n(p1591_irq_block_slot(),__ATOMIC_ACQUIRE),
         (unsigned)((v>>16)&65535u),(unsigned)((v>>41)&1u),(unsigned)((v>>42)&1u),
         (unsigned)((v>>44)&1u),(unsigned)((v>>45)&1u),(unsigned)(v&65535u),
-        (unsigned)p1549_st.input_path);
+        (unsigned)p1549_st.input_path,__atomic_load_n(&p1592_chg_hyst_st.rearms,__ATOMIC_RELAXED));
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1591_charger_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1591_charger_stats,"A","P1591 VSAFE0V fix, Sink PD19 WDT decoupling and 900mA input lease");

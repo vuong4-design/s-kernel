@@ -110,6 +110,7 @@ static inline void hakios_p126_diag_add(unsigned index,uint64_t count){(void)ind
 #include "hakios.bcm_shub.h"
 #include "hakios.thermal_provider.h"
 #include "hakios.p1555_mag.h"
+#include "hakios.p1592_thermal.h"
 #include "hakios.p1547_policy.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -2505,6 +2506,11 @@ static void p12_shub_step(void){
         mach_absolute_time()<__atomic_load_n(&p143_mag_until,__ATOMIC_ACQUIRE);
     if(p1555_mag_auto){int thermal=hakios_thermal_max_mc();if(!hakios_p152_ready() || thermal<=0 || thermal>=65000)mag_quiet=false;}
     if(mag_req && !mag_quiet)__atomic_store_n(&p143_mag_request,0,__ATOMIC_RELEASE);
+    static int p1592_mag_profile=-1;
+    if(p1592_mag_profile<0)p1592_mag_profile=hakios_p1568_requested()?1:0;
+    bool p1592_mag_quiet=p1592_mag_idle_eligible(p1592_mag_profile!=0,(deny&2u)!=0,
+        q_readers==1 && p143_reader_backboard,boot[1],(deny&(16u|32u))!=0,
+        (deny&(64u|128u))!=0,__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE)!=0 || mag_req);
     lck_mtx_unlock(&shub_lock);
     const uint8_t ids[2]={SSP_GYRO,SSP_MAG};
     for(unsigned i=0;i<2;i++){
@@ -2513,7 +2519,7 @@ static void p12_shub_step(void){
         __atomic_store_n(&p13_shub_reason[i],reason,__ATOMIC_RELAXED);
         __atomic_store_n(&p13_shub_requested[i],requested[i],__ATOMIC_RELAXED);
         __atomic_store_n(&p13_shub_applied[i],old,__ATOMIC_RELAXED);
-        bool eligible=(quiet && boot[i]) || (i==1 && mag_quiet);
+        bool eligible=(quiet && boot[i]) || (i==1 && (mag_quiet || p1592_mag_quiet));
         if(p12_shub_saved[i]){
             if(eligible)continue;
             if(p12_shub_restore_attempts[i]>=3)continue;
