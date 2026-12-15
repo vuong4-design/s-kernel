@@ -95,9 +95,9 @@ static void p1549_manage(const struct hakios_battery_state *b,bool battery_ok){
     struct p1549_snapshot x=p1549_read(b,battery_ok);
     bool due=!p1549_last_kick || x.i.seconds<p1549_last_kick || x.i.seconds-p1549_last_kick>=20u;
     p1549_st.protect68=hakios_p1568_requested() && p1552_wired_ok(&x.i,x.c12_valid,x.c12);
-    p1549_st.wdt_block68=hakios_p1568_requested() && p1568_wdt_pd_block(x.pd_valid,x.cc0,x.cc1,x.pd0);
+    p1549_st.wdt_block68=hakios_p1568_requested() && (p1549_st.p1591?p1591_wdt_pd_block(x.pd_valid,x.cc0,x.cc1,x.pd0,x.pd1):p1568_wdt_pd_block(x.pd_valid,x.cc0,x.cc1,x.pd0));
     struct p1549_plan p=p1549_step(&p1549_st,&x.i,x.cc_valid,x.cc0,x.cc1,x.epoch,due);
-    bool profile70=hakios_p1568_requested()!=0, fallback70=false;
+    bool profile70=hakios_p1568_requested()!=0 && !p1549_st.p1591, fallback70=false;
     uint64_t gen70=profile70?p1570_hard_generation():0,usb70=profile70?hakios_p1551_usb_identity():0;
     struct p1570_buck *b70=&p1570_buck_state;
     if(profile70){
@@ -112,7 +112,7 @@ static void p1549_manage(const struct hakios_battery_state *b,bool battery_ok){
          * Pure step is evaluated on a copy to avoid counting time twice. */
         struct p1549_state copy=p1549_st;
         copy.protect68=hakios_p1568_requested() && p1552_wired_ok(&before.i,before.c12_valid,before.c12);
-        copy.wdt_block68=hakios_p1568_requested() && p1568_wdt_pd_block(before.pd_valid,before.cc0,before.cc1,before.pd0);
+        copy.wdt_block68=hakios_p1568_requested() && (copy.p1591?p1591_wdt_pd_block(before.pd_valid,before.cc0,before.cc1,before.pd0,before.pd1):p1568_wdt_pd_block(before.pd_valid,before.cc0,before.cc1,before.pd0));
         struct p1549_plan check=p1549_step(&copy,&before.i,before.cc_valid,before.cc0,before.cc1,before.epoch,due);
         bool check70=fallback70 && p1570_same_source(&x,&before,usb70,gen70) &&
             p1570_buck_plan(b70,&copy,&before.i,p1570_physical_snapshot(&copy,&before),before.epoch,usb70,gen70,p1549_last_kick,due,&check);
@@ -192,7 +192,7 @@ static void p1549_manage(const struct hakios_battery_state *b,bool battery_ok){
         if((due || p.action==P1549_WDT || (flags&48u)) && (!p1567_wdt_reported || key!=p1567_wdt_report_key || i->seconds<p1567_wdt_report_s || i->seconds-p1567_wdt_report_s>=20u)){
             p1567_wdt_reported=true;p1567_wdt_report_key=key;p1567_wdt_report_s=i->seconds;
             if(hakios_p1568_requested())say("p1568-wdt-pd: at=%llu pd_valid=%u pd=%02x blocked=%u c12_valid=%u c12=%02x scope=raw_status_veto_not_permission\n",
-                (unsigned long long)at,x.pd_valid,x.pd0,p1568_wdt_pd_block(x.pd_valid,x.cc0,x.cc1,x.pd0),x.c12_valid,x.c12);
+                (unsigned long long)at,x.pd_valid,x.pd0,p1549_st.p1591?p1591_wdt_pd_block(x.pd_valid,x.cc0,x.cc1,x.pd0,x.pd1):p1568_wdt_pd_block(x.pd_valid,x.cc0,x.cc1,x.pd0),x.c12_valid,x.c12);
             say("p1567-wdt: at=%llu last_kick_s=%llu age_s=%llu due=%u action=%u result=%u wdt_guard=%x policy_guard=%x lease_epoch=%llu irq_block=%u valid=%u cc_valid=%u cc=%02x/%02x bc=%02x st1=%02x ok=%02x dtls=%02x/%02x/%02x cnfg=%02x/%02x/%02x/%02x/%02x scope=existing_snapshot_no_new_permission\n",
                 (unsigned long long)at,(unsigned long long)kick_before,(unsigned long long)(kick_before && i->seconds>=kick_before?i->seconds-kick_before:0),due,p.action,result,wdt_guard,p.guard,
                 (unsigned long long)p1549_st.legacy_wdt_epoch,__atomic_load_n(&p1553_irq_block,__ATOMIC_ACQUIRE),i->valid,x.cc_valid,x.cc0,x.cc1,i->bc,i->st1,i->ok,i->dtls00,i->dtls01,i->dtls02,i->c00,i->c02,i->c04,i->c06,i->c09);

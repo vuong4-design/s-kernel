@@ -579,6 +579,8 @@ static bool p1553_irq_drain(bool force,uint8_t *latch){
             p1570_hard_tuple(event_ok,baseline,__atomic_load_n(&p1553_irq_block,__ATOMIC_ACQUIRE)!=0,
                 irq[0],irq[1],irq[2],a[1],cc[0],cc[1],cc[2],cc[3]) && a[0]==0x2fu && a[2]==0x82u;
         if(reason)__atomic_store_n(&p1553_irq_block,1,__ATOMIC_RELEASE);
+        if(p1591_irq_reason(event_ok,baseline,irq[0],irq[1],irq[2],a[1],cc[2],cc[0],cc[1],cc[3]))
+            __atomic_store_n(p1591_irq_block_slot(),1,__ATOMIC_RELEASE);
         if(hakios_p1568_requested() && !baseline)
             say("p1571-cc-baseline: at=%llu valid=%u irq=%02x/%02x/%02x cc=%02x/%02x pd=%02x/%02x bc=%02x reason=%u water_class=%u vsafe0v_bit=%u scope=initial_latch_not_source_permission\n",
                 (unsigned long long)mach_absolute_time(),event_ok,irq[0],irq[1],irq[2],cc[0],cc[1],cc[2],cc[3],a[2],reason,
@@ -679,7 +681,7 @@ static void p1552_cc_observe(bool bc_ok,uint8_t bc,bool lifecycle){
     bool valid=watch && raw;
     /* Nonzero PD message invalidates an elevated c53 candidate even
      * when the original CC and role tuple stays unchanged. */
-    if(lifecycle && cc[2]!=0)valid=false;
+    if(lifecycle && cc[2]!=0 && !(profile68 && p1591_pd_sink_benign(cc[0],cc[1],cc[2],cc[3])))valid=false;
     uint64_t value=valid?((1ull<<32)|bc|((uint64_t)cc[0]<<8)|((uint64_t)cc[1]<<16)|((uint64_t)(cc[3]&0x90u)<<24)):0;
     uint64_t old=__atomic_load_n(&p1552_cc_word,__ATOMIC_RELAXED),mask=(1ull<<33)-1u;
     uint64_t next=(old&mask)==value?old:(((old>>33)+1u)<<33)|value;
@@ -700,7 +702,7 @@ static void p1552_cc_observe(bool bc_ok,uint8_t bc,bool lifecycle){
         if(cls==0 && bc==0x82)__atomic_fetch_add(&p1565_cc_cdp_no_conn,1u,__ATOMIC_RELAXED);
         unsigned pin=cc[0]>>6,rp=(cc[0]>>4)&3u;
         if(cls==1 && (pin==1 || pin==2) && rp)__atomic_fetch_add(&p1565_cc_coherent_sink,1u,__ATOMIC_RELAXED);
-        if(valid && p1548_rp_ma(cc[0],cc[1]) && !(cc[0]&8u) && !(cc[3]&0x90u))
+        if(valid && (profile68?p1591_rp_ma(cc[0],cc[1]):p1548_rp_ma(cc[0],cc[1])) && !(cc[0]&8u) && !(cc[3]&0x90u))
             __atomic_fetch_add(&p1570_cc_clean_sink,1u,__ATOMIC_RELAXED);
     }
     if(profile63 && watch && rows<24u){
@@ -1880,8 +1882,10 @@ battery_thread(void *arg, __unused wait_result_t result)
                 if(hakios_p1549_requested()){
                     p1549_st.integrated=hakios_p1550_requested()!=0;
                     p1549_st.protect68=hakios_p1568_requested()!=0;
+                    p1549_st.p1591=hakios_p1568_requested()!=0;
                     __atomic_store_n(&p1549_enabled,1,__ATOMIC_RELEASE);
                     say("p1549-charger: enabled pmic_rev=3 no_raise=1 no_enable=1 no_rearm=1 scope=legacy_manager_only\n");
+                    if(p1549_st.p1591)say("p1591-charger: enabled vsafe0v_fix=1 sink_pd19_wdt=1 input_cap_ma=900 charge_cap_ma=450 aicl_rollback_ma=475\n");
                     if(hakios_p1551_requested())say("p1551-input: enabled qualified CDP lease, separate accounting\n");
                 }else{
                 __atomic_store_n(&p1548_charger_enabled,1,__ATOMIC_RELEASE);
@@ -1904,6 +1908,7 @@ battery_thread(void *arg, __unused wait_result_t result)
     p1558_input_profile=p1556_input_profile && hakios_p1558_requested();
     p1559_input_profile=p1558_input_profile && hakios_p1559_requested();
     p1562_input_profile=p1559_input_profile && hakios_p1562_requested();
+    p1591_input_profile=p1562_input_profile && hakios_p1568_requested();
     if(p1553_input_profile)__atomic_store_n(&p1553_irq_enable,1,__ATOMIC_RELEASE);
 	for (unsigned tick = 0;; tick++) {
 		if (chg_wdt && tick % WDT_KICK_POLLS == 0) {

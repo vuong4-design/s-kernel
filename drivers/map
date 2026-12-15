@@ -83,6 +83,7 @@ power/max77705 bsd/dev/hakios.p1549_manager.h
 power/max77705 bsd/dev/hakios.p1551_input.h
 power/max77705 bsd/dev/hakios.p1552_source.h
 power/max77705 bsd/dev/hakios.p1553_lifecycle.h
+power/max77705 bsd/dev/hakios.p1591_charger.h
 power/exynos bsd/dev/hakios.exynos_cpufreq.c
 power/exynos bsd/dev/hakios.p4_idle_math.h
 power/exynos bsd/dev/hakios.p4_cpu_lab.h

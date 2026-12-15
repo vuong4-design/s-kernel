@@ -5,12 +5,19 @@
  * USB worker owns its existing switch, battery worker owns charger writes.
  * A generation is an observed change witness, not cable identity. */
 #include "hakios.p1553_lifecycle.h"
-static bool p1552_input_profile,p1553_input_profile;
+static bool p1552_input_profile,p1553_input_profile,p1591_input_profile;
 static struct p1553_lifecycle p1553_lifecycle;
 static uint64_t p1553_lifecycle_word;
 static uint64_t p1553_irq_generation(void){
     uint64_t w=__atomic_load_n(&p1553_irq_word,__ATOMIC_ACQUIRE),at=__atomic_load_n(&p1553_irq_at,__ATOMIC_ACQUIRE),now=mach_absolute_time(),ns=0;
     if(!__atomic_load_n(&p1553_irq_identity,__ATOMIC_ACQUIRE) || __atomic_load_n(&p1553_irq_block,__ATOMIC_ACQUIRE) ||
+       !(w&(1ull<<24)) || !at || now<at || w!=__atomic_load_n(&p1553_irq_word,__ATOMIC_ACQUIRE))return 0;
+    absolutetime_to_nanoseconds(now-at,&ns);
+    return ns<=750000000ull?w>>25:0;
+}
+static uint64_t p1591_irq_generation(void){
+    uint64_t w=__atomic_load_n(&p1553_irq_word,__ATOMIC_ACQUIRE),at=__atomic_load_n(&p1553_irq_at,__ATOMIC_ACQUIRE),now=mach_absolute_time(),ns=0;
+    if(!__atomic_load_n(&p1553_irq_identity,__ATOMIC_ACQUIRE) || __atomic_load_n(p1591_irq_block_slot(),__ATOMIC_ACQUIRE) ||
        !(w&(1ull<<24)) || !at || now<at || w!=__atomic_load_n(&p1553_irq_word,__ATOMIC_ACQUIRE))return 0;
     absolutetime_to_nanoseconds(now-at,&ns);
     return ns<=750000000ull?w>>25:0;
@@ -33,7 +40,7 @@ static bool p1552_source_sample(const struct p1549_snapshot *x,uint8_t c12,bool 
         locked_read(MUIC,0x0a,c,sizeof(c))==0;
     bool same=ok && x->i.valid && x->cc_valid && a[0]==x->i.st1 &&
         a[2]==x->i.bc && c[0]==x->cc0 && c[1]==x->cc1;
-    unsigned path=same && !(c[3]&0x90u)?p1552_source_path(&x->i,true,c[0],c[1]):0;
+    unsigned path=same && !(c[3]&0x90u)?(p1591_input_profile?p1591_source_path(&x->i,true,c[0],c[1]):p1552_source_path(&x->i,true,c[0],c[1])):0;
     uint64_t v=(uint64_t)a[0]|((uint64_t)a[1]<<8)|((uint64_t)a[2]<<16)|
         ((uint64_t)c[0]<<24)|((uint64_t)c[1]<<32)|((uint64_t)c[2]<<40)|
         ((uint64_t)c[3]<<48)|((uint64_t)same<<56)|((uint64_t)path<<57)|((uint64_t)ok<<59);
@@ -74,8 +81,9 @@ static bool p1552_source_sample(const struct p1549_snapshot *x,uint8_t c12,bool 
         __atomic_store_n(&p1553_lifecycle_word,pub,__ATOMIC_RELEASE);
         if(!old_blocked && p1553_lifecycle.blocked)say("p1553-lifecycle: blocked sysmsg=%02x pdmsg=%02x changes=%u scope=raw_status_not_irq\n",a[1],c[2],p1553_lifecycle.changes);
     }
+    bool p1591_ok=p1591_lifecycle_ok(same,a[1],c[2],c[0],c[1],c[3],p1553_lifecycle.por_edges,p1553_lifecycle.invalid);
     /* No DFP or explicit PD contract on this 5V non-PD input path. */
-    return same && !(c[3]&0x90u) && lifecycle_ok;
+    return same && !(c[3]&0x90u) && (p1591_input_profile?p1591_ok:lifecycle_ok);
 }
 static int p1552_source_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(req->newptr)return EPERM;

@@ -1,6 +1,7 @@
 #ifndef HAKIOS_P1549_POLICY_H
 #define HAKIOS_P1549_POLICY_H
 #include "hakios.p1548_charge.h"
+#include "hakios.p1591_charger.h"
 /* No current raise, charge enable, mode restart, WDT rearm or AFC.
  * BC classification is independent of Rp; it is NOT an active grant.
  * The fast source observer is a change witness, not a cable identity.
@@ -10,7 +11,7 @@ enum {P1549_BAD_READ=1u,P1549_BAD_SOURCE=2u,P1549_BAD_MODE=4u,P1549_BAD_CC=8u,
       P1549_HW_FAULT=16u,P1549_TEMP=32u,P1549_FULL=64u,P1549_TIMER=128u,
       P1549_LATCH=256u,P1549_OWN_OFF=512u,P1549_NO_RAISE=1024u,P1549_OBSERVER=2048u};
 struct p1549_state {
-    bool hot,cold,reduced,full,expired,terminal,io_fault,owned_off,attached,integrated,protect68,wdt_block68;
+    bool hot,cold,reduced,full,expired,terminal,io_fault,owned_off,attached,integrated,protect68,wdt_block68,p1591;
     unsigned absent,session,stable,last_key;
     uint64_t last_seconds,charging_s,last_epoch,off_epoch,session_start,legacy_wdt_epoch,input_epoch;
     uint8_t input_cc0,input_cc1,input_bc,input_path;
@@ -92,7 +93,14 @@ static inline bool p1551_rollback_allowed(uint8_t mode,uint8_t protect,uint8_t l
     return ((mode&15u)==4u || (mode&15u)==5u) && (protect&12u)==12u &&
         p142_input_ma(limit)>475u && p142_input_ma(limit)<=900u;
 }
+static inline bool p1591_lease_matches(const struct p1549_state *s,const struct p142_charge_in *i,bool cv,uint8_t c0,uint8_t c1,uint64_t epoch){
+    return s->input_epoch && s->input_epoch==epoch && s->input_bc==i->bc &&
+        p142_input_ma(i->c09)==900u && p1591_charge_cap_ok(i) &&
+        !s->terminal && !s->io_fault && !s->expired && !s->hot && !s->cold &&
+        p1591_source_path(i,cv,c0,c1)!=0u && !p1591_source_guard(i,cv,c0,c1,epoch);
+}
 static inline bool p1551_lease_matches(const struct p1549_state *s,const struct p142_charge_in *i,bool cv,uint8_t c0,uint8_t c1,uint64_t epoch){
+    if(s->p1591)return p1591_lease_matches(s,i,cv,c0,c1,epoch);
     return s->input_epoch && s->input_epoch==epoch && c0==s->input_cc0 && c1==s->input_cc1 &&
         p142_input_ma(i->c09)==900u && !s->terminal && !s->io_fault && !s->expired && !s->hot && !s->cold &&
         (s->input_path?(s->input_bc==i->bc && s->input_path==p1552_source_path(i,cv,c0,c1) &&
@@ -193,8 +201,9 @@ static inline struct p1549_plan p1549_step(struct p1549_state *s,const struct p1
         bool cc_valid,uint8_t cc0,uint8_t cc1,uint64_t epoch,bool due_wdt){
     struct p1549_plan p={.guard=P1549_NO_RAISE,.source=p142_source_of(i->bc)};
     unsigned chg=i->dtls01&15u,mode=i->c00&15u,chgin=(i->dtls00>>5)&3u,bat=(i->dtls01>>4)&7u;
-    p.rp=cc_valid?p1548_rp_ma(cc0,cc1):0;
-    p.cc_path=p1548_cc_path(i,cc_valid,cc0,cc1);
+    bool owned91=s->p1591 && s->input_epoch!=0u && s->input_epoch==epoch && p142_input_ma(i->c09)==900u && p1591_charge_cap_ok(i);
+    p.rp=cc_valid?(s->p1591?p1591_rp_ma(cc0,cc1):p1548_rp_ma(cc0,cc1)):0;
+    p.cc_path=s->p1591?p1591_cc_path(i,cc_valid,cc0,cc1,owned91):p1548_cc_path(i,cc_valid,cc0,cc1);
     if(!i->valid){s->absent=0;s->stable=0;s->legacy_wdt_epoch=0;s->last_seconds=0;p.guard|=P1549_BAD_READ;return p;}
     /* Thermal alarm permits only a one-way protective CHG-off action. */
     bool hard_fault=chgin==2u || (i->dtls02&15u) || chg==6u || chg==10u || chg==11u ||
@@ -209,8 +218,8 @@ static inline struct p1549_plan p1549_step(struct p1549_state *s,const struct p1
             /* Terminal/ambiguous I/O faults remain latched for this boot.
              * Clear only the nonterminal session after physical absence. */
             bool terminal=s->terminal,io_fault=s->io_fault,integrated=s->integrated;
-            unsigned session=s->session;bool protect68=s->protect68;
-            *s=(struct p1549_state){.terminal=terminal,.io_fault=io_fault,.absent=2,.session=session,.integrated=integrated,.protect68=protect68};
+            unsigned session=s->session;bool protect68=s->protect68,p1591=s->p1591;
+            *s=(struct p1549_state){.terminal=terminal,.io_fault=io_fault,.absent=2,.session=session,.integrated=integrated,.protect68=protect68,.p1591=p1591};
         }
         s->stable=0;s->last_seconds=0;p.guard|=P1549_BAD_SOURCE;return p;
     }
@@ -235,7 +244,7 @@ static inline struct p1549_plan p1549_step(struct p1549_state *s,const struct p1
     if(s->full)p.guard|=P1549_FULL;
     if(s->expired)p.guard|=P1549_TIMER;
     if(!i->temp_valid || s->hot || s->cold || i->temp<1000 || i->temp>3900)p.guard|=P1549_TEMP;
-    bool base=p1549_base(i),safe_cc=p1549_cc_safe(i,cc_valid,cc0,cc1);
+    bool base=p1549_base(i),safe_cc=s->p1591?p1591_cc_safe(i,cc_valid,cc0,cc1,owned91):p1549_cc_safe(i,cc_valid,cc0,cc1);
     if(!epoch || epoch!=s->legacy_wdt_epoch || i->bc!=0x82 || !i->host ||
        !cc_valid || !(cc1==8u && (cc0==0u || cc0==0x71u)) ||
        p1548_wdt_guard(i,cc_valid,0,8,s->terminal || s->io_fault))s->legacy_wdt_epoch=0;
@@ -288,7 +297,8 @@ static inline struct p1549_plan p1549_step(struct p1549_state *s,const struct p1
      * the observer for all new protective configuration transactions. */
     if(epoch==0){
         p.guard|=P1549_OBSERVER;
-        if(due_wdt && !s->wdt_block68 && !s->terminal && !p1548_wdt_guard(i,cc_valid,cc0,cc1,false)){
+        unsigned wdt0=s->p1591?p1591_wdt_guard(i,cc_valid,cc0,cc1,false,false):p1548_wdt_guard(i,cc_valid,cc0,cc1,false);
+        if(due_wdt && !s->wdt_block68 && !s->terminal && !wdt0){
             p.action=P1549_WDT;p.reg=0xbd;p.want=(i->c06&~3u)|1u;
         }
         return p;
@@ -313,7 +323,7 @@ static inline struct p1549_plan p1549_step(struct p1549_state *s,const struct p1
         p.action=P1549_CHARGE_DOWN;p.reg=0xb9;p.want=(i->c02&192u)|9u;return p;
     }
     if(!due_wdt || s->wdt_block68 || (chg==8u && !s->owned_off))return p;
-    unsigned wdt=p1548_wdt_guard(i,cc_valid,cc0,cc1,false);
+    unsigned wdt=s->p1591?p1591_wdt_guard(i,cc_valid,cc0,cc1,false,owned91):p1548_wdt_guard(i,cc_valid,cc0,cc1,false);
     /* If WE turned off CHG, state8/buck-only is expected. Preserve WDTEN,
      * only with valid 5V, AICL, good battery, nonterminal temp and limits.
      * Never infer ownership from arbitrary state8 or rearm state11. */
