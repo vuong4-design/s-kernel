@@ -234,7 +234,7 @@ static void p1551_try(const struct hakios_battery_state *b,bool battery_ok){
     if(!p1549_same(&expected,&after) || p1551_check(&after,after12,after12_ok) || !p1551_cc_pair(&after) ||
        after12!=before12 || p1549_epoch(after.i.bc)!=after.epoch || hakios_p1551_usb_identity()!=usb ||
        (p1552_input_profile && p1552_cc_generation(&after)!=cc_epoch) ||
-       (p1553_input_profile && (p1591_input_profile?p1591_irq_generation()!=irq_epoch:p1553_irq_generation()!=irq_epoch))){
+       (p1553_input_profile && (p1591_input_profile?p1591_irq_generation()!=irq_epoch:p1553_irq_generation()!=irq_epoch)){
         p1551_fault=true;p1549_st.io_fault=true;p1551_rollback(4096u);return;
     }
     p1549_st.input_epoch=after.epoch;p1549_st.input_cc0=after.cc0;p1549_st.input_cc1=after.cc1;p1551_lease_usb=usb;
