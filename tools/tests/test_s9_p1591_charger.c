@@ -100,6 +100,7 @@ static void reset_bus(uint8_t c09,uint8_t c02,uint8_t c0,uint8_t c1,uint8_t pd0)
     p1551_guard=p1551_stable=p1551_ma=0;
     p1551_candidate_epoch=p1551_candidate_usb=p1551_lease_usb=p1551_deadline_at=p1551_last_monitor=p1551_battery_at=0;
     p1552_candidate_cc_epoch=p1552_lease_cc_epoch=p1553_candidate_irq_epoch=p1553_lease_irq_epoch=0;
+    p1592_chg_hyst_st=(struct p1592_chg_hyst){0};
     wdt_writes=raise_writes=down_writes=chg_down_writes=off_writes=0;
 }
 static void step_s(unsigned s,uint64_t bc_ep,uint64_t cc_gen,uint64_t irq_gen){
@@ -168,15 +169,25 @@ int main(void){
     step_s(25,1,1,1);assert(wdt_writes==1 && p1551_stable==1);       /* WDT kicked under PD19! */
     step_s(30,1,1,1);assert(p1551_stable==2);
     step_s(35,1,1,1);assert(p1551_active && hw[0xc0]==0x23 && hw[0xb9]==0x49);
-    /* SoC thermal >= 67C immediately rolls 900mA back to 475mA */
-    hottest_mc=67000;
+    /* P1592: 69C stays active; SoC thermal >= 70C immediately rolls 900mA back to 475mA */
+    hottest_mc=69000;
     clock_ns=35250000000ull;publish_usb_observers(1,1,1);p1551_monitor(&battery,true);
-    assert(!p1551_active && p1551_rollback_verified && hw[0xc0]==0x12);
+    assert(p1551_active && hw[0xc0]==0x23);
+    hottest_mc=70000;
+    clock_ns=35500000000ull;publish_usb_observers(1,1,1);p1551_monitor(&battery,true);
+    assert(!p1551_active && p1551_rollback_verified && p1551_guard==64u && hw[0xc0]==0x12);
+    /* P1592 thermal hysteresis re-arm: cool <=64C for 15s -> releases used & re-enters 900mA */
+    hottest_mc=63000;
+    step_s(40,1,1,1);assert(p1551_used && p1592_chg_hyst_st.rearms==0u);
+    step_s(50,1,1,1);assert(p1551_used && p1592_chg_hyst_st.rearms==0u);
+    step_s(56,1,1,1);assert(!p1551_used && p1592_chg_hyst_st.rearms==1u && p1551_stable==1u);
+    step_s(61,1,1,1);assert(p1551_stable==2u);
+    step_s(66,1,1,1);assert(p1551_active && hw[0xc0]==0x23 && hw[0xb9]==0x49);
 
     /* 5. Sysctl output sanity */
     struct sysctl_oid oid={0};struct sysctl_req req={0};
     assert(p1591_charger_stats(&oid,NULL,0,&req)==0);
-    assert(strstr(mock_out,"vsafe0v_fix=1") && strstr(mock_out,"sink_pd19_wdt=1"));
+    assert(strstr(mock_out,"vsafe0v_fix=1") && strstr(mock_out,"sink_pd19_wdt=1") && strstr(mock_out,"rearms=1"));
     puts("PASS P1591 VSAFE0V polarity fix, Sink PD19 WDT decoupling, owned 900/450mA lease and AICL/thermal rollback");
     return 0;
 }

@@ -152,7 +152,7 @@ struct p1592_chg_hyst {
 static inline bool p1592_chg_hyst_should_rearm(struct p1592_chg_hyst *s,
         uint64_t now_ms, bool thermal_only_rollback,
         int hottest_mc, int batt_dc, bool aicl_ok, bool temp_valid) {
-    if (!thermal_only_rollback || s->rearms >= P1592_CHG_REARM_MAX) {
+    if (!thermal_only_rollback || s->rearms >= (unsigned)P1592_CHG_REARM_MAX) {
         s->cool_since_ms = 0;
         return false;
     }
@@ -167,7 +167,7 @@ static inline bool p1592_chg_hyst_should_rearm(struct p1592_chg_hyst *s,
         s->cool_since_ms = now_ms ? now_ms : 1u;
         return false;
     }
-    if (now_ms - s->cool_since_ms < P1592_CHG_REARM_HOLD_MS)
+    if (now_ms - s->cool_since_ms < (uint64_t)P1592_CHG_REARM_HOLD_MS)
         return false;
     s->cool_since_ms = 0;
     s->rearms++;

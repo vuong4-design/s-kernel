@@ -71,7 +71,7 @@ static inline unsigned p1592_therm_step(struct p1592_therm_state *s, bool enable
         } else {
             s->cool = 0u;
         }
-        if (s->hold >= P1592_THERM_MIN_HOLD && s->cool >= P1592_THERM_COOL_DWELL) {
+        if (s->hold >= (unsigned)P1592_THERM_MIN_HOLD && s->cool >= (unsigned)P1592_THERM_COOL_DWELL) {
             s->level--;
             s->hold = 0u;
             s->cool = 0u;
@@ -115,18 +115,18 @@ static inline uint32_t p1592_idle_big_cores(struct p1592_idle_park_state *s,
         return all_big_cores;
     }
     if (s->parked) {
-        if (quiet_ms < P1592_PARK_QUIET_MS ||
-            lit_load >= P1592_UNPARK_LIT_LOAD ||
-            big_sum >= P1592_UNPARK_BIG_SUM) {
+        if (quiet_ms < (uint64_t)P1592_PARK_QUIET_MS ||
+            lit_load >= (uint32_t)P1592_UNPARK_LIT_LOAD ||
+            big_sum >= (uint32_t)P1592_UNPARK_BIG_SUM) {
             p1592_idle_force_unpark(s);
             return all_big_cores;
         }
         return 0u;
     }
-    if (quiet_ms >= P1592_PARK_QUIET_MS &&
-        lit_load <= P1592_PARK_LIT_MAX_LOAD &&
-        big_sum <= P1592_PARK_BIG_MAX_SUM) {
-        if (++s->quiet_windows >= P1592_PARK_QUIET_WINDOWS) {
+    if (quiet_ms >= (uint64_t)P1592_PARK_QUIET_MS &&
+        lit_load <= (uint32_t)P1592_PARK_LIT_MAX_LOAD &&
+        big_sum <= (uint32_t)P1592_PARK_BIG_MAX_SUM) {
+        if (++s->quiet_windows >= (unsigned)P1592_PARK_QUIET_WINDOWS) {
             s->parked = true;
             s->parks++;
             return 0u;
@@ -140,8 +140,8 @@ static inline uint32_t p1592_little_idle_floor(uint32_t base_floor,
         bool enabled, bool start_done, bool ufs_safe,
         bool ufs_block, bool pilot_busy) {
     if (enabled && start_done && ufs_safe && !ufs_block && !pilot_busy &&
-        base_floor > P1592_LIT_IDLE_FLOOR_KHZ)
-        return P1592_LIT_IDLE_FLOOR_KHZ;
+        base_floor > (uint32_t)P1592_LIT_IDLE_FLOOR_KHZ)
+        return (uint32_t)P1592_LIT_IDLE_FLOOR_KHZ;
     return base_floor;
 }
 static inline bool p1592_mag_idle_eligible(bool enabled, bool fault,

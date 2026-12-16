@@ -145,7 +145,7 @@ static void p1551_try(const struct hakios_battery_state *b,bool battery_ok){
             !__atomic_load_n(p1591_irq_block_slot(),__ATOMIC_ACQUIRE) &&
             hakios_p152_ready() && hakios_p152_state()==0;
         int hottest_rearm=hakios_thermal_max_mc();
-        if(p1592_chg_hyst_should_rearm(&p1592_chg_hyst_st,now_ns/NSEC_PER_MSEC,
+        if(p1592_chg_hyst_should_rearm(&p1592_chg_hyst_st,now_ns/1000000ull,
            therm_only,hottest_rearm,x.i.temp,(x.i.ok&0x80u)!=0,x.i.temp_valid)){
             p1551_used=p1551_raised=p1551_rollback_attempted=p1551_rollback_verified=false;
             p1551_stable=0;p1551_candidate_epoch=0;p1551_guard=256u;
