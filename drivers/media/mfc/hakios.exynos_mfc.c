@@ -249,7 +249,7 @@ static int dead;                        /* a step failed: the block is not used 
 static int fw_up;
 static uint32_t p1594_mfc_qch_saved, p1594_mfc_dbg_saved;
 static bool p1594_mfc_pd_off;
-static unsigned p1594_mfc_gates, p1594_mfc_wakes;
+static unsigned p1594_mfc_gates, p1594_mfc_wakes, p1595_mfc_skip_reason;
 static bool mfc_close_clean=true,mfc_crc_ok;
 static lck_mtx_t *mfc_lock;
 
@@ -1371,7 +1371,7 @@ p1594_mfc_wake_locked(void)
 		return false;
 	}
 	wr(cmu_mfc, P545_MFC_QCH, p1594_mfc_qch_saved);
-	if (!wait_bits(cmu_mfc, P545_MFC_QCH, UINT32_MAX, p1594_mfc_qch_saved, 1000) ||
+	if (!wait_bits(cmu_mfc, P545_MFC_QCH, (P545_MFC_AUTO | QCH_REQ), QCH_REQ, 1000) ||
 	    !wait_bits(cmu_mfc, P545_MFC_DBG, UINT32_MAX, p1594_mfc_dbg_saved, 1000)) {
 		dead = 1;
 		return false;
@@ -1383,25 +1383,35 @@ p1594_mfc_wake_locked(void)
 	return true;
 }
 
-/* Hardware-qualified P127545 single-leaf auto-QCH gate (0x302C only).
- * Never mutate TOP_GATE, MFC_BUS_USER, SYSMMU/bus QCHs, or RISC_ON/MFC_RESET:
- * mutating non-leaf CMU_MFC QCHs + MFC_BUS_USER caused an AXI/APB bus abort
- * on the first mfc_open() at t=36.7s. */
+/* P1594/P1595: gate only the hardware-qualified P127545 single leaf
+ * P545_MFC_QCH (0x302C) into automatic Q-channel clock gating while idle.
+ * Never mutate TOP_GATE, MFC_BUS_USER, non-leaf CMU_MFC Q-channels, or
+ * RISC_ON. Checks control bits [1:0] (auto|req) and publishes skip_reason. */
 static void
 p1594_mfc_sleep_locked(void)
 {
 	uint32_t q, dbg, auto_q;
+	unsigned skip = 0u;
 
-	if (!hakios_p1568_requested() || dead || !fw_up || !mfc_crc_ok ||
-	    !mfc_close_clean || mfc_opens != 0 || I.open || p545_mfc_active ||
-	    __atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE) ||
-	    !p545_mfc_access() || !regs)
+	if (__atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE))
 		return;
+	if (!hakios_p1568_requested()) skip |= 1u;
+	if (dead || !fw_up || !mfc_crc_ok || !mfc_close_clean) skip |= 2u;
+	if (mfc_opens != 0 || I.open || p545_mfc_active) skip |= 4u;
+	if (!p545_mfc_access() || !regs) skip |= 8u;
+	if (skip != 0u) {
+		__atomic_store_n(&p1595_mfc_skip_reason, skip, __ATOMIC_RELAXED);
+		return;
+	}
 	q = rd(cmu_mfc, P545_MFC_QCH);
 	dbg = rd(cmu_mfc, P545_MFC_DBG);
-	if ((q & 7u) != QCH_REQ || dbg != 4u ||
-	    irq_answer || R(HOST2RISC_INT) || R(RISC2HOST_INT))
+	if ((q & 7u) != QCH_REQ) skip |= 16u;
+	if (dbg != 4u) skip |= 32u;
+	if (irq_answer || R(HOST2RISC_INT) || R(RISC2HOST_INT)) skip |= 64u;
+	if (skip != 0u) {
+		__atomic_store_n(&p1595_mfc_skip_reason, skip, __ATOMIC_RELAXED);
 		return;
+	}
 	if (irq_on)
 		gic_v3_spi_mask(MFC_INTID);
 	__atomic_store_n(&p1594_mfc_pd_off, true, __ATOMIC_RELEASE);
@@ -1409,14 +1419,33 @@ p1594_mfc_sleep_locked(void)
 	p1594_mfc_dbg_saved = dbg;
 	auto_q = (q & ~QCH_REQ) | P545_MFC_AUTO;
 	wr(cmu_mfc, P545_MFC_QCH, auto_q);
-	if (!wait_bits(cmu_mfc, P545_MFC_QCH, UINT32_MAX, auto_q, 1000)) {
+	if (!wait_bits(cmu_mfc, P545_MFC_QCH, (P545_MFC_AUTO | QCH_REQ), P545_MFC_AUTO, 1000)) {
 		wr(cmu_mfc, P545_MFC_QCH, q);
 		__atomic_store_n(&p1594_mfc_pd_off, false, __ATOMIC_RELEASE);
 		if (irq_on)
 			gic_v3_spi_unmask(MFC_INTID);
+		__atomic_store_n(&p1595_mfc_skip_reason, 128u, __ATOMIC_RELAXED);
 		return;
 	}
+	__atomic_store_n(&p1595_mfc_skip_reason, 0u, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&p1594_mfc_gates, 1u, __ATOMIC_RELAXED);
+}
+
+void hakios_p1595_mfc_try_idle(void);
+void hakios_p1595_mfc_try_idle(void)
+{
+	if (!mfc_lock || __atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE))
+		return;
+	if (!lck_mtx_try_lock(mfc_lock))
+		return;
+	p1594_mfc_sleep_locked();
+	lck_mtx_unlock(mfc_lock);
+}
+
+unsigned hakios_p1595_mfc_skip_get(void);
+unsigned hakios_p1595_mfc_skip_get(void)
+{
+	return __atomic_load_n(&p1595_mfc_skip_reason, __ATOMIC_RELAXED);
 }
 
 bool hakios_p1594_mfc_is_idle(void);

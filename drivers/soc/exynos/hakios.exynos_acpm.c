@@ -1329,3 +1329,168 @@ bool hakios_p1594_cmu_live_khz(uint32_t *int_khz, uint32_t *disp_khz, uint32_t *
 	if (fsys0_khz) *fsys0_khz = ok ? rates.fsys0 : 0u;
 	return ok;
 }
+
+/* P1595: conservative static-screen MIF DVFS helpers. The legacy P127544
+ * transport interlock inside hakios_acpm_request() remains authoritative for
+ * all external/legacy callers. These helpers require a validated ECT MINLOCK
+ * table, matching FVMAP snapshots, FVP channel-1 DATA_INIT + SET_CONST commit,
+ * and restrict targets strictly to the 4 intermediate levels [1014..1794 MHz]. */
+static bool p1595_mif_fvp_ready, p1595_mif_fvp_failed;
+static int p1595_mif_fvp_last_err;
+
+int hakios_p1595_mif_init_fvp(void);
+int hakios_p1595_mif_init_fvp(void)
+{
+	struct p545_ect_snapshot ect;
+	struct p545_int_fv fv = { 0 }, again = { 0 };
+	static const uint32_t req_opps[4] = { 1794000u, 1539000u, 1352000u, 1014000u };
+	uint32_t use_level = 0u;
+	int err = 0;
+
+	if (__atomic_load_n(&p1595_mif_fvp_ready, __ATOMIC_ACQUIRE))
+		return 0;
+	if (__atomic_load_n(&p1595_mif_fvp_failed, __ATOMIC_ACQUIRE))
+		return p1595_mif_fvp_last_err ? p1595_mif_fvp_last_err : EIO;
+	if (!p545_ect_get(&ect)) {
+		p1595_mif_fvp_last_err = ENOENT;
+		__atomic_store_n(&p1595_mif_fvp_failed, true, __ATOMIC_RELEASE);
+		return ENOENT;
+	}
+	lck_mtx_lock(&acpm_lock);
+	if (p1595_mif_fvp_ready) {
+		lck_mtx_unlock(&acpm_lock);
+		return 0;
+	}
+	if (!acpm_ready || !channels[HAKIOS_ACPM_CH_DVFS].usable ||
+	    !channels[1].usable || channels[1].buffer ||
+	    p545_dvfs_uncertain || p149_dvfs_timeouts != 0 || bus_max != 0) {
+		err = ENXIO;
+		goto fail_locked;
+	}
+	if (!p545_int_fv_snapshot(&fv)) {
+		err = ENOENT;
+		goto fail_locked;
+	}
+	__builtin_arm_dsb(15);
+	if (!p545_int_fv_snapshot(&again) || memcmp(&fv, &again, sizeof(fv)) != 0) {
+		err = EAGAIN;
+		goto fail_locked;
+	}
+	for (unsigned k = 0u; k < 4u; k++) {
+		uint32_t min_int = 0u;
+		if (!p545_int_has(fv.mif, fv.nm, req_opps[k]) ||
+		    !p545_int_lookup(ect.mif, ect.mif_n, req_opps[k], &min_int) ||
+		    !p545_int_has(fv.intr, fv.ni, min_int)) {
+			err = EINVAL;
+			goto fail_locked;
+		}
+		if (req_opps[k] == 1014000u && min_int > 178000u) {
+			err = ERANGE;
+			goto fail_locked;
+		}
+		if (req_opps[k] == 1794000u && min_int > 534000u) {
+			err = ERANGE;
+			goto fail_locked;
+		}
+	}
+	/* Samsung exynos9810_bus_mif.c: send filtered MIF OPP <= 2093 MHz and its
+	 * exact ECT INT MINLOCK pair on FVP channel 1 with DATA_INIT (5), then
+	 * commit nr_constraint + boot initial_freq (1794 MHz) with SET_CONST (1). */
+	for (uint32_t i = 0u; i < fv.nm; i++) {
+		uint32_t min_int = 0u;
+		uint32_t cmd[4];
+		if (fv.mif[i] > 2093000u)
+			continue;
+		if (!p545_int_lookup(ect.mif, ect.mif_n, fv.mif[i], &min_int)) {
+			err = EINVAL;
+			goto fail_locked;
+		}
+		cmd[0] = use_level;
+		cmd[1] = fv.mif[i];
+		cmd[2] = 5u; /* DATA_INIT */
+		cmd[3] = min_int;
+		err = request_queue(&channels[1], 1u, cmd);
+		if (err != 0)
+			goto fail_locked;
+		use_level++;
+	}
+	if (use_level < 4u) {
+		err = EINVAL;
+		goto fail_locked;
+	}
+	{
+		uint32_t commit[4] = { use_level, 1794000u, 5u /* DATA_INIT */, 1u /* SET_CONST */ };
+		err = request_queue(&channels[1], 1u, commit);
+		if (err != 0)
+			goto fail_locked;
+	}
+	__atomic_store_n(&p1595_mif_fvp_ready, true, __ATOMIC_RELEASE);
+	p1595_mif_fvp_last_err = 0;
+	lck_mtx_unlock(&acpm_lock);
+	printf("p1595-mif: FVP channel 1 initialized (%u levels, init=1794000 kHz)\n", use_level);
+	return 0;
+
+fail_locked:
+	p1595_mif_fvp_last_err = err;
+	__atomic_store_n(&p1595_mif_fvp_failed, true, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&acpm_lock);
+	printf("p1595-mif: FVP init failed err=%d levels=%u (falling back to INT/DISP/FSYS0 only)\n", err, use_level);
+	return err;
+}
+
+int hakios_p1595_mif_set(uint32_t khz);
+int hakios_p1595_mif_set(uint32_t khz)
+{
+	uint32_t cmd[4] = { 0u, khz, 0u, 0u };
+	int err;
+
+	if (khz != 1794000u && khz != 1539000u && khz != 1352000u && khz != 1014000u)
+		return EINVAL;
+	if (!__atomic_load_n(&p1595_mif_fvp_ready, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&p1595_mif_fvp_failed, __ATOMIC_ACQUIRE))
+		return EPERM;
+	lck_mtx_lock(&acpm_lock);
+	if (!acpm_ready || !channels[HAKIOS_ACPM_CH_DVFS].usable ||
+	    p545_dvfs_uncertain || p149_dvfs_timeouts != 0 || bus_max != 0) {
+		lck_mtx_unlock(&acpm_lock);
+		return ENXIO;
+	}
+	err = channels[HAKIOS_ACPM_CH_DVFS].buffer
+	    ? request_buffer(&channels[HAKIOS_ACPM_CH_DVFS], HAKIOS_ACPM_CH_DVFS, cmd)
+	    : request_queue(&channels[HAKIOS_ACPM_CH_DVFS], HAKIOS_ACPM_CH_DVFS, cmd);
+	lck_mtx_unlock(&acpm_lock);
+	return err;
+}
+
+bool hakios_p1595_cmu_mif_live(uint32_t *mif_pll_khz, uint32_t *ddrphy2x_khz, uint32_t *mif_mux);
+bool hakios_p1595_cmu_mif_live(uint32_t *mif_pll_khz, uint32_t *ddrphy2x_khz, uint32_t *mif_mux)
+{
+	static vm_offset_t p95_top, p95_mif;
+	uint32_t r[P545_NREG], r2[P545_NREG];
+	struct p545_cmu_rates rates = { 0 };
+	uint32_t mux = 0u;
+	bool ok = false;
+
+	if (!HAKIOS_SOC_HAS(APM_MBOX_PA))
+		return false;
+	lck_mtx_lock(&acpm_lock);
+	if (!p95_top) p95_top = ml_io_map(EXYNOS_CMU_TOP_PA, 0x4000);
+	if (!p95_mif) p95_mif = ml_io_map(CMU_MIF_PA, 0x2000);
+	if (p95_top && p95_mif) {
+		for (unsigned i = 0; i < P545_NREG; i++)
+			r[i] = rd(i >= P545_MIF_PLL ? p95_mif : p95_top, p545_offsets[i]);
+		__builtin_arm_dsb(15);
+		for (unsigned i = 0; i < P545_NREG; i++)
+			r2[i] = rd(i >= P545_MIF_PLL ? p95_mif : p95_top, p545_offsets[i]);
+		if (memcmp(r, r2, sizeof(r)) == 0) {
+			rates = p545_decode(r);
+			mux = r[P545_MIF_M] & 1u;
+			ok = rates.mif_pll != 0u;
+		}
+	}
+	lck_mtx_unlock(&acpm_lock);
+	if (mif_pll_khz) *mif_pll_khz = ok ? rates.mif_pll : 0u;
+	if (ddrphy2x_khz) *ddrphy2x_khz = ok ? rates.ddrphy2x : 0u;
+	if (mif_mux) *mif_mux = ok ? mux : 0u;
+	return ok;
+}
