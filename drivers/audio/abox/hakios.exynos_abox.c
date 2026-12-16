@@ -1358,7 +1358,7 @@ static uint32_t p1593_abox_qmask,p1593_abox_smask;
 static uint64_t p1593_abox_at,p1593_abox_ticks,p1593_stream_boot_us;
 static bool p1593_abox_enabled(void){
     static int cached=-1;
-    if(cached<0){uint32_t arg=1;(void)PE_parse_boot_argn("p1593",&arg,sizeof(arg));cached=(hakios_p1568_requested()!=0 && arg!=0)?1:0;}
+    if(cached<0)cached=hakios_p1568_requested()!=0?1:0;
     return cached!=0;
 }
 static bool p1593_abox_quiet(void){

@@ -54,7 +54,7 @@ static uint32_t p1593_wifi_ui_off, p1593_wifi_auto_pm_ok;
 static uint64_t p1593_wifi_quiesced;
 static bool p1593_wifi_enabled(void){
     static int cached=-1;
-    if(cached<0){uint32_t arg=1;(void)PE_parse_boot_argn("p1593",&arg,sizeof(arg));cached=(hakios_p1568_requested()!=0 && arg!=0)?1:0;}
+    if(cached<0)cached=hakios_p1568_requested()!=0?1:0;
     return cached!=0;
 }
 void hakios_p1593_wifi_stats_get(unsigned *ui_off,uint64_t *quiesced,unsigned *auto_pm);

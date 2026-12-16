@@ -2509,9 +2509,8 @@ static void p12_shub_step(void){
     if(mag_req && !mag_quiet)__atomic_store_n(&p143_mag_request,0,__ATOMIC_RELEASE);
     static int p1592_mag_profile=-1,p1593_mag_profile=-1;
     if(p1592_mag_profile<0){
-        uint32_t p93_arg=1;(void)PE_parse_boot_argn("p1593",&p93_arg,sizeof(p93_arg));
         p1592_mag_profile=hakios_p1568_requested()?1:0;
-        p1593_mag_profile=(p1592_mag_profile && p93_arg!=0)?1:0;
+        p1593_mag_profile=p1592_mag_profile;
     }
     bool p1592_mag_quiet=p1592_mag_idle_eligible(p1592_mag_profile!=0,(deny&2u)!=0,
         q_readers==1 && p143_reader_backboard,boot[1],

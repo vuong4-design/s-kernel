@@ -3123,7 +3123,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	p1277_psci_query_once(); /* optional read-only capability SMC, no suspend */
     p1566_on=hakios_p1566_requested()!=0;
     p1568_on=hakios_p1568_requested()!=0;
-    {uint32_t p93_arg=1;(void)PE_parse_boot_argn("p1593",&p93_arg,sizeof(p93_arg));p1593_on=p1463_repair_boot && p1568_on && p93_arg!=0;}
+    p1593_on=p1463_repair_boot && p1568_on;
     uint32_t p1566_bigmask=0;
     if(p1566_on){
         const ml_topology_info_t *top=ml_get_topology_info();

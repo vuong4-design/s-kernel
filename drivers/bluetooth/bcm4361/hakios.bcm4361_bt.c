@@ -1216,7 +1216,7 @@ static uint32_t p1593_bt_event,p1593_bt_gated,p1593_bt_gates,p1593_bt_empty;
 static uint64_t p1593_bt_sleeps;
 static bool p1593_bt_enabled(void){
     static int cached=-1;
-    if(cached<0){uint32_t arg=1;(void)PE_parse_boot_argn("p1593",&arg,sizeof(arg));cached=(hakios_p1568_requested()!=0 && arg!=0)?1:0;}
+    if(cached<0)cached=hakios_p1568_requested()!=0?1:0;
     return cached!=0;
 }
 static void p1593_bt_wake(void){

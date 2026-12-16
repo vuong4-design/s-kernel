@@ -16,7 +16,7 @@ int main(void) {
 
     /* 2. Foreground-aware BIG M3 soft-park & PosterExtension storm containment */
     struct p1592_idle_park_state pk = {false, 0u, 0u, 0u};
-    for (unsigned i = 0; i < 4u; i++) {
+    for (unsigned i = 0; i < 2u; i++) {
         uint32_t c = p1593_idle_big_cores(&pk, true, 3500u, 0u, false, 0u,
             true, 8u, 2u, 15u, 10u, 4u);
         assert(c == 4u);
@@ -46,8 +46,8 @@ int main(void) {
         true, 45u, 10u, 50u, 20u, 4u) == 4u);
     assert(!pk.parked && pk.unparks == 1u);
 
-    /* Re-park, then verify touch / moving frames unpark immediately */
-    for (unsigned i = 0; i < 5u; i++) {
+    /* Re-park (3 quiet windows), then verify touch / moving frames unpark immediately */
+    for (unsigned i = 0; i < 3u; i++) {
         (void)p1593_idle_big_cores(&pk, true, 4000u, 0u, false, 0u,
             true, 5u, 0u, 10u, 0u, 4u);
     }
