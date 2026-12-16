@@ -16,8 +16,9 @@
  *    200 ms event block; awake owner 1..16 ms backoff).
  * 5. ABOX silent stream pause (RDMA0 + UAIF1 stop + QCHANNEL/SYSPOWER release)
  *    across screen-ON and screen-OFF after sustained silence, instant wake on write.
- * 6. SSP_MAG 200 ms screen-ON idle rate unblocked when /dev/hakios-gnss is only
- *    passively open without an active/pending GNSS RPC transaction. */
+ * 6. SSP_MAG 200 ms screen-ON idle rate fenced on full BCM4775 GNSS ownership
+ *    (16u | 32u) + p152_ready + 128-step settle dwell to prevent gnssd
+ *    RESET/PASSTHROUGH SPI collisions (MAG_RESTORE_OR_COMMAND_FAULT). */
 enum {
     P1593_MOVING_GAP_MAX_MS = 50u,
     P1593_FG_IDLE_MAX_LOAD = 25u,
@@ -37,7 +38,8 @@ enum {
     P1593_BT_ON_IDLE_MAX_MS = 16u,
     P1593_ABOX_BOOT_SETTLE_US = 20000000u,
     P1593_ABOX_QUIET_SOUND_US = 3000000u,
-    P1593_ABOX_QUIET_SINK_US = 5000000u
+    P1593_ABOX_QUIET_SINK_US = 5000000u,
+    P1593_MAG_SETTLE_STEPS = 128u
 };
 
 static inline bool p1593_frame_is_moving(uint64_t gap_ms) {
@@ -178,9 +180,22 @@ static inline bool p1593_abox_idle_eligible(bool enabled, bool other_owner,
 }
 
 static inline bool p1593_mag_gnss_busy(unsigned deny_mask) {
-    /* Bit 32u is gnss_req_busy || gnss_req_pending (active hub transaction).
-     * Bit 16u is passive /dev/hakios-gnss open handle, which receives non-SSP
-     * RPCs only and does not conflict with SSP_MAG rate changes. */
-    return (deny_mask & 32u) != 0u;
+    /* Both bit 16u (/dev/hakios-gnss open by gnssd) and bit 32u (active/pending
+     * GNSS hub write) must block SSP_CHANGE_DELAY: BCM4775 shares one SPI MCU
+     * between SSP and GNSS, and gnssd runs multi-packet RESET/PASSTHROUGH ESW
+     * loads across separate write() calls while holding /dev/hakios-gnss open. */
+    return (deny_mask & (16u | 32u)) != 0u;
+}
+
+static inline bool p1593_mag_dwell_ready(bool raw_eligible, bool p152_ready,
+        bool already_saved, unsigned *quiet_streak) {
+    if (!raw_eligible || !p152_ready) {
+        if (quiet_streak) *quiet_streak = 0u;
+        return false;
+    }
+    if (already_saved)
+        return true;
+    unsigned n = quiet_streak ? ++(*quiet_streak) : 1u;
+    return n >= (unsigned)P1593_MAG_SETTLE_STEPS;
 }
 #endif

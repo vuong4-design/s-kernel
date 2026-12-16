@@ -34,6 +34,7 @@ for (const k of [
   'p1593_bt_idle_wait_ms',
   'p1593_abox_idle_eligible',
   'p1593_mag_gnss_busy',
+  'p1593_mag_dwell_ready',
 ]) assert(h93.includes(k), `missing ${k} in hakios.p1593_power.h`);
 
 assert(!h93.includes('NSEC_PER_MSEC') && !h93.includes('<kern/'), 'hakios.p1593_power.h must stay pure C11');
@@ -45,7 +46,7 @@ assert(cpu.includes('p1593_bg_storm_big_cap_khz(') && cpu.includes('p1593_bg_sto
 assert(cpu.includes('p1593_power_stats') && cpu.includes('scope=p1593_idle_power_gate'));
 
 assert(ssp.includes('#include "hakios.p1593_power.h"'));
-assert(ssp.includes('p1593_mag_gnss_busy(deny)') && ssp.includes('hakios_p1593_mag_rate_get'));
+assert(ssp.includes('p1593_mag_gnss_busy(deny)') && ssp.includes('p1593_mag_dwell_ready(') && ssp.includes('hakios_p1593_mag_rate_get'));
 
 assert(abox.includes('#include "hakios.p1593_power.h"'));
 assert(abox.includes('p1593_abox_idle_eligible(') && abox.includes('p1593_abox_release_clocks('));

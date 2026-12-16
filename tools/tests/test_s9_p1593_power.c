@@ -94,13 +94,24 @@ int main(void) {
     assert(p1593_abox_idle_eligible(true, false, true, true, true, 0u, 25000000u, 6000000u, 6000000u));
     assert(!p1593_abox_idle_eligible(true, false, true, false, true, 1u, 30000000u, 10000000u, 10000000u));
 
-    /* 6. SSP_MAG passive GNSS open handle (16u) vs active GNSS RPC (32u) */
+    /* 6. SSP_MAG full BCM4775 GNSS fence (16u | 32u) + p152_ready + 128-step dwell */
     assert(!p1593_mag_gnss_busy(0u));
-    assert(!p1593_mag_gnss_busy(16u));
+    assert(p1593_mag_gnss_busy(16u));
     assert(p1593_mag_gnss_busy(32u));
     assert(p1593_mag_gnss_busy(16u | 32u));
-    assert(p1592_mag_idle_eligible(true, false, true, true, p1593_mag_gnss_busy(16u), false, false));
+    assert(p1592_mag_idle_eligible(true, false, true, true, p1593_mag_gnss_busy(0u), false, false));
+    assert(!p1592_mag_idle_eligible(true, false, true, true, p1593_mag_gnss_busy(16u), false, false));
     assert(!p1592_mag_idle_eligible(true, false, true, true, p1593_mag_gnss_busy(32u), false, false));
+    unsigned mag_streak = 0u;
+    assert(!p1593_mag_dwell_ready(true, false, false, &mag_streak));
+    for (unsigned i = 1u; i <= 128u; i++) {
+        bool ok = p1593_mag_dwell_ready(true, true, false, &mag_streak);
+        if (i < 128u) assert(!ok);
+        else assert(ok);
+    }
+    assert(p1593_mag_dwell_ready(true, true, true, &mag_streak));
+    assert(!p1593_mag_dwell_ready(false, true, true, &mag_streak));
+    assert(mag_streak == 0u);
 
     printf("PASS S9 P1593 idle hardware power gate and daemon storm clamp C11 tests\n");
     return 0;

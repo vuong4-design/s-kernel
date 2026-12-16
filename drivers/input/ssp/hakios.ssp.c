@@ -2508,6 +2508,7 @@ static void p12_shub_step(void){
     if(p1555_mag_auto){int thermal=hakios_thermal_max_mc();if(!hakios_p152_ready() || thermal<=0 || thermal>=65000)mag_quiet=false;}
     if(mag_req && !mag_quiet)__atomic_store_n(&p143_mag_request,0,__ATOMIC_RELEASE);
     static int p1592_mag_profile=-1,p1593_mag_profile=-1;
+    static unsigned p1593_mag_streak;
     if(p1592_mag_profile<0){
         p1592_mag_profile=hakios_p1568_requested()?1:0;
         p1593_mag_profile=p1592_mag_profile;
@@ -2516,6 +2517,10 @@ static void p12_shub_step(void){
         q_readers==1 && p143_reader_backboard,boot[1],
         p1593_mag_profile?p1593_mag_gnss_busy(deny):(deny&(16u|32u))!=0,
         (deny&(64u|128u))!=0,__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE)!=0 || mag_req);
+    if(p1593_mag_profile){
+        p1592_mag_quiet=p1593_mag_dwell_ready(p1592_mag_quiet,hakios_p152_ready(),
+            p12_shub_saved[1]!=0,&p1593_mag_streak);
+    }
     lck_mtx_unlock(&shub_lock);
     const uint8_t ids[2]={SSP_GYRO,SSP_MAG};
     for(unsigned i=0;i<2;i++){
@@ -2529,7 +2534,13 @@ static void p12_shub_step(void){
             if(eligible)continue;
             if(p12_shub_restore_attempts[i]>=3)continue;
             uint8_t b[10]={id};shub_put32(b+1,p12_shub_saved[i]);
-            if(ssp_cmd(SSP_CHANGE_DELAY,SSP_AP2HUB_WRITE,0,b,sizeof(b))){
+            bool restored_ok=ssp_cmd(SSP_CHANGE_DELAY,SSP_AP2HUB_WRITE,0,b,sizeof(b));
+            if(!restored_ok && p1593_mag_profile){
+                uint8_t rb[5]={id,0,0,0,0};
+                if(ssp_cmd(SSP_SENSOR_REMOVE,SSP_AP2HUB_WRITE,0,rb,5))ssp.enabled&=~(1ull<<id);
+                restored_ok=sensor_on(id,p12_shub_saved[i]);
+            }
+            if(restored_ok){
                 __atomic_store_n(&p127_shub_rate[id],p12_shub_saved[i],__ATOMIC_RELAXED);p12_shub_saved[i]=0;p12_shub_restore_attempts[i]=0;
                 __atomic_fetch_and(&p12_shub_active,~(1u<<i),__ATOMIC_RELEASE);__atomic_fetch_add(&p12_shub_restores,1u,__ATOMIC_RELAXED);
                 if(i==1){
