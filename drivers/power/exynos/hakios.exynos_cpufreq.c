@@ -168,6 +168,7 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p152_policy.h"
 #include "hakios.p1546_policy.h"
 #include "hakios.p1592_thermal.h"
+#include "hakios.p1593_power.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -482,6 +483,7 @@ hakios_exynos_cpufreq_touch(void)
 	/* Any real touch immediately withdraws the no-finger thermal experiment. */
 	__atomic_store_n(&p12_frame_streak, 0, __ATOMIC_RELEASE);
 	before = __atomic_exchange_n(&touch_last, now, __ATOMIC_RELEASE);
+	__atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE);
 	hakios_p124_gpu_touch();
 	hakios_p127_stop(7);
 	if(__atomic_load_n(&p124_cpu_mode,__ATOMIC_RELAXED)<=2)
@@ -512,7 +514,7 @@ hakios_exynos_cpufreq_fingers(uint32_t down)
 	}
 	now = mach_absolute_time();
 	before = __atomic_exchange_n(&fingers, down, __ATOMIC_RELEASE);
-	if (down != 0) __atomic_store_n(&p12_frame_streak, 0, __ATOMIC_RELEASE);
+	if (down != 0) { __atomic_store_n(&p12_frame_streak, 0, __ATOMIC_RELEASE); __atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE); }
 	if (before == 0 && down != 0) {
 		hakios_p124_gpu_touch();
 		if(__atomic_load_n(&p124_cpu_mode,__ATOMIC_RELAXED)<=2)
@@ -587,8 +589,20 @@ hakios_exynos_cpufreq_frame(void)
         if(budget && budget<60)nanoseconds_to_absolutetime((4ull*NSEC_PER_SEC)/(3ull*budget),&deadline);
         __atomic_fetch_add(now-before>deadline?&frames_late:&frames_on_time,1,__ATOMIC_RELAXED);
     }
+	bool p93_moving = false;
+	if (before != 0 && now >= before) {
+		uint64_t p93_gap_ns = 0;
+		absolutetime_to_nanoseconds(now - before, &p93_gap_ns);
+		if (p1593_frame_is_moving(p93_gap_ns / NSEC_PER_MSEC)) {
+			p93_moving = true;
+			__atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE);
+		} else if (p1593_on) {
+			__atomic_fetch_add(&p1593_static_frames_ignored, 1u, __ATOMIC_RELAXED);
+		}
+	}
 	__atomic_fetch_add(&frame_count, 1, __ATOMIC_RELAXED);
-	if (!boost_on(before, frame_span, now)) {
+	if (!boost_on(before, frame_span, now) &&
+	    !(p1593_on && gov_policy == 2 && !p93_moving && !__atomic_load_n(&p6_mode, __ATOMIC_RELAXED))) {
 		if (__atomic_load_n(&p6_mode,__ATOMIC_RELAXED))
 			__atomic_fetch_add(&p6_boost_requests,1,__ATOMIC_RELAXED);
 		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
@@ -889,7 +903,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     policy_sysctl, "I", "the governor's policy: 1 as first, 3 scion, 2 scion without parking, 4 that with frame pacing (gov_policy=)");
 
 static uint64_t idle_before[MAX_CPUS];
-static bool p1566_on,p1568_on,p1566_prev_valid[MAX_CPUS];
+static bool p1566_on,p1568_on,p1593_on,p1566_prev_valid[MAX_CPUS];
+static uint64_t p1593_active_last,p1593_static_frames_ignored,p1593_bg_storm_clamps;
 static unsigned p1571_core_masks_prev=~0u;
 static uint64_t p1571_gate4[2][4];
 static uint64_t p1568_begin[MAX_CPUS],p1568_end[MAX_CPUS];
@@ -984,6 +999,33 @@ static int p1592_thermal_stats(__unused struct sysctl_oid *o,__unused void *a,__
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1592_thermal_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1592_thermal_stats,"A","P1592 static-idle floor, BIG soft-park and early thermal ceiling");
+__attribute__((weak)) void hakios_p1593_wifi_pcie_state(unsigned *gated,unsigned *gates){if(gated)*gated=0;if(gates)*gates=0;}
+__attribute__((weak)) void hakios_p1593_wifi_stats_get(unsigned *ui_off,uint64_t *quiesced,unsigned *auto_pm){if(ui_off)*ui_off=0;if(quiesced)*quiesced=0;if(auto_pm)*auto_pm=0;}
+__attribute__((weak)) void hakios_p1593_bt_stats_get(unsigned *gated,unsigned *gates,uint64_t *sleeps){if(gated)*gated=0;if(gates)*gates=0;if(sleeps)*sleeps=0;}
+__attribute__((weak)) void hakios_p1593_abox_stats_get(unsigned *paused,unsigned *pauses,unsigned *resumes,uint64_t *paused_ms){if(paused)*paused=0;if(pauses)*pauses=0;if(resumes)*resumes=0;if(paused_ms)*paused_ms=0;}
+__attribute__((weak)) unsigned hakios_p1593_mag_rate_get(void){return 0;}
+static int p1593_power_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    if(req->newptr)return EPERM;
+    unsigned pcie_gated=0,pcie_gates=0,wifi_off=0,wifi_pm=0,bt_gated=0,bt_gates=0,ab_paused=0,ab_pauses=0,ab_resumes=0;
+    uint64_t wifi_q=0,bt_sl=0,ab_ms=0;
+    hakios_p1593_wifi_pcie_state(&pcie_gated,&pcie_gates);
+    hakios_p1593_wifi_stats_get(&wifi_off,&wifi_q,&wifi_pm);
+    hakios_p1593_bt_stats_get(&bt_gated,&bt_gates,&bt_sl);
+    hakios_p1593_abox_stats_get(&ab_paused,&ab_pauses,&ab_resumes,&ab_ms);
+    char out[448];
+    snprintf(out,sizeof(out),
+        "version=1 enabled=%u static_frames_ignored=%llu bg_storm_clamps=%llu big_rec=%u wifi_ui_off=%u pcie_qch_gated=%u pcie_gates=%u wifi_quiesced=%llu wifi_auto_pm=%u bt_gated=%u bt_gates=%u bt_sleeps=%llu abox_paused=%u abox_pauses=%u abox_resumes=%u abox_paused_ms=%llu mag_rate_ms=%u scope=p1593_idle_power_gate",
+        (unsigned)p1593_on,
+        (unsigned long long)__atomic_load_n(&p1593_static_frames_ignored,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&p1593_bg_storm_clamps,__ATOMIC_RELAXED),
+        __atomic_load_n(&p1592_pub_big_rec,__ATOMIC_RELAXED),
+        wifi_off,pcie_gated,pcie_gates,(unsigned long long)wifi_q,wifi_pm,
+        bt_gated,bt_gates,(unsigned long long)bt_sl,
+        ab_paused,ab_pauses,ab_resumes,(unsigned long long)ab_ms,
+        hakios_p1593_mag_rate_get());
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1593_power_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1593_power_stats,"A","P1593 idle hardware power gates, static-frame filter and daemon storm clamp");
 extern uint64_t hakios_p1568_shadow_reason(unsigned which);
 static int p1568_span_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(req->newptr)return EPERM;
@@ -1414,6 +1456,23 @@ ceiling_now(struct cluster *c)
         unsigned p92_lvl=__atomic_load_n(&p1592_pub_lvl,__ATOMIC_RELAXED);
         uint32_t p92_cap=c==&clusters[1]?p1592_therm_big_cap_khz(p92_lvl):p1592_therm_lit_cap_khz(p92_lvl);
         if(p92_cap)max=MIN(max,p92_cap);
+        if(p1593_on && gov_policy==2){
+            uint64_t now93=mach_absolute_time();
+            bool fg93_ok=p1566_on && p1567_raw_good[0]==4 && p1566_good[0]>0 &&
+                p1567_raw_good[1]==4 && p1566_good[1]>0;
+            int32_t soc93=hakios_thermal_max_mc();
+            uint32_t bg93_cap=c==&clusters[1]
+                ?p1593_bg_storm_big_cap_khz(true,p1592_park.parked,interactive(now93),
+                    __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),fg93_ok,
+                    p1566_fg[0],p1566_fg[1],soc93)
+                :p1593_bg_storm_lit_cap_khz(true,p1592_park.parked,interactive(now93),
+                    __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),fg93_ok,
+                    p1566_fg[0],p1566_fg[1],clusters[0].load,soc93);
+            if(bg93_cap && max>bg93_cap){
+                max=bg93_cap;
+                __atomic_fetch_add(&p1593_bg_storm_clamps,1u,__ATOMIC_RELAXED);
+            }
+        }
     }
 	if(c==&clusters[0] && p1279_profile){
         uint32_t requested=c->levels[level_at_most(c,max)];
@@ -2111,15 +2170,28 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 		uint32_t stock_cores=gov_policy != 3 || !temp_fresh(c) || !scion_temp_ok(mc, 0) || c->thermal != 0 ? SCION_BIG_CORES :
 		    scion_cores(&park, &scion_soc, big_cores, c->core_load, clusters[0].load, c->cur, mc, window);
 		if (p1463_repair_boot && p1568_on && gov_policy == 2) {
-		    uint64_t p92_last = MAX(__atomic_load_n(&frame_last, __ATOMIC_ACQUIRE), __atomic_load_n(&touch_last, __ATOMIC_ACQUIRE));
+		    uint64_t p92_last = MAX(__atomic_load_n(p1593_on ? &p1593_active_last : &frame_last, __ATOMIC_ACQUIRE),
+		        __atomic_load_n(&touch_last, __ATOMIC_ACQUIRE));
 		    uint64_t p92_qns = 0;
 		    if (p92_last && now >= p92_last) absolutetime_to_nanoseconds(now - p92_last, &p92_qns);
 		    else if (!p92_last) absolutetime_to_nanoseconds(now, &p92_qns);
 		    bool p92_ok = __atomic_load_n(&p152_start_done, __ATOMIC_ACQUIRE) != 0 &&
 		        !p124_cpu_active(now) && !hakios_p127_mode() && !p1533_busy() && !p1277_auto_blocks();
-		    stock_cores = p1592_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
-		        __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
-		        clusters[0].load, c->sum_now, stock_cores);
+		    bool p93_fg_ok = p1566_on && p1567_raw_good[0] == 4 && p1566_good[0] > 0 &&
+		        p1567_raw_good[1] == 4 && p1566_good[1] > 0;
+		    stock_cores = p1593_on
+		        ? p1593_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
+		            __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
+		            p93_fg_ok, p1566_fg[0], p1566_fg[1], clusters[0].load, c->sum_now, stock_cores)
+		        : p1592_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
+		            __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
+		            clusters[0].load, c->sum_now, stock_cores);
+		    if (p1593_on && p1592_park.parked && p93_fg_ok &&
+		        (clusters[0].load >= 55u || c->sum_now >= 40u) &&
+		        p1566_fg[0] <= (uint32_t)P1593_FG_IDLE_MAX_LOAD &&
+		        p1566_fg[1] <= (uint32_t)P1593_FG_IDLE_MAX_LOAD) {
+		        __atomic_fetch_add(&p1593_bg_storm_clamps, 1u, __ATOMIC_RELAXED);
+		    }
 		    __atomic_store_n(&p1592_pub_parks, p1592_park.parks, __ATOMIC_RELAXED);
 		    __atomic_store_n(&p1592_pub_unparks, p1592_park.unparks, __ATOMIC_RELAXED);
 		}
@@ -3051,6 +3123,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	p1277_psci_query_once(); /* optional read-only capability SMC, no suspend */
     p1566_on=hakios_p1566_requested()!=0;
     p1568_on=hakios_p1568_requested()!=0;
+    {uint32_t p93_arg=1;(void)PE_parse_boot_argn("p1593",&p93_arg,sizeof(p93_arg));p1593_on=p1463_repair_boot && p1568_on && p93_arg!=0;}
     uint32_t p1566_bigmask=0;
     if(p1566_on){
         const ml_topology_info_t *top=ml_get_topology_info();

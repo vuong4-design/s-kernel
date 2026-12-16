@@ -61,6 +61,7 @@
  * (Silicium's starlte.dts: pcie0@116A0000, wlan, cfg_wlanen, wlan_host_wake, pcie0_clkreq, pcie0_perst, pcie_wake).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -720,6 +721,57 @@ static const struct { uint16_t gate, qch; const char *name; } dma_path[] = {
 };
 static vm_offset_t mmu, fsys1_sysreg;
 static bool mmu_clocked, mmu_probe, coherent;
+static uint32_t gate_sysmmu_boot;
+static bool gate_sysmmu_saved;
+static LCK_GRP_DECLARE(p1593_pcie_grp, "p1593-pcie");
+static LCK_MTX_DECLARE(p1593_pcie_lock, &p1593_pcie_grp);
+static uint32_t p1593_pcie_gated, p1593_pcie_gates;
+
+bool hakios_exynos_pcie_idle_gate(bool gate);
+bool
+hakios_exynos_pcie_idle_gate(bool gate)
+{
+	if (!handed_over || elbi == 0 || cmu == 0) {
+		return false;
+	}
+	lck_mtx_lock(&p1593_pcie_lock);
+	if (gate) {
+		if (!__atomic_load_n(&p1593_pcie_gated, __ATOMIC_ACQUIRE)) {
+			wr(elbi, ELBI_QCH_SEL, 0xfffu);
+			if (gate_sysmmu_saved && !(gate_sysmmu_boot & GATE_MANUAL)) {
+				wr(cmu, GATE_SYSMMU, rd(cmu, GATE_SYSMMU) & ~GATE_MANUAL);
+				mmu_clocked = false;
+			}
+			__atomic_store_n(&p1593_pcie_gated, 1u, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&p1593_pcie_gates, 1u, __ATOMIC_RELAXED);
+		}
+	} else {
+		if (__atomic_load_n(&p1593_pcie_gated, __ATOMIC_ACQUIRE)) {
+			if (gate_sysmmu_saved) {
+				wr(cmu, GATE_SYSMMU, rd(cmu, GATE_SYSMMU) | GATE_MANUAL | GATE_CG_VAL);
+				(void)rd(cmu, GATE_SYSMMU);
+				mmu_clocked = true;
+			}
+			wr(elbi, ELBI_QCH_SEL, 0u);
+			(void)rd(elbi, ELBI_QCH_SEL);
+			__atomic_store_n(&p1593_pcie_gated, 0u, __ATOMIC_RELEASE);
+		}
+	}
+	lck_mtx_unlock(&p1593_pcie_lock);
+	return true;
+}
+
+void hakios_p1593_wifi_pcie_state(unsigned *gated, unsigned *gates);
+void
+hakios_p1593_wifi_pcie_state(unsigned *gated, unsigned *gates)
+{
+	if (gated != NULL) {
+		*gated = __atomic_load_n(&p1593_pcie_gated, __ATOMIC_ACQUIRE);
+	}
+	if (gates != NULL) {
+		*gates = __atomic_load_n(&p1593_pcie_gates, __ATOMIC_RELAXED);
+	}
+}
 
 static void
 say_kept(const char *format, ...) __printflike(1, 2);
@@ -757,6 +809,10 @@ dma_path_open(void)
 		bool closed, force;
 
 		v = rd(cmu, dma_path[i].gate);
+		if (dma_path[i].gate == GATE_SYSMMU && !gate_sysmmu_saved) {
+			gate_sysmmu_boot = v;
+			gate_sysmmu_saved = true;
+		}
 		closed = (v & GATE_MANUAL) && !(v & GATE_CG_VAL);
 		/* the SysMMU's clock is switched on as Android does, closed or hardware-run (its registers: mmu_probe only) */
 		force = closed || dma_path[i].gate == GATE_SYSMMU;
@@ -992,6 +1048,17 @@ hakios_exynos_pcie_quiesce(void)
 {
 	if (!reg_on || peric0 == 0 || fsys1 == 0) {
 		return;
+	}
+	if (handed_over && __atomic_load_n(&p1593_pcie_gated, __ATOMIC_ACQUIRE) != 0) {
+		if (cmu != 0 && gate_sysmmu_saved) {
+			wr(cmu, GATE_SYSMMU, rd(cmu, GATE_SYSMMU) | GATE_MANUAL | GATE_CG_VAL);
+			(void)rd(cmu, GATE_SYSMMU);
+		}
+		if (elbi != 0) {
+			wr(elbi, ELBI_QCH_SEL, 0u);
+			(void)rd(elbi, ELBI_QCH_SEL);
+		}
+		__atomic_store_n(&p1593_pcie_gated, 0u, __ATOMIC_RELEASE);
 	}
 	if (handed_over) {
 		/* INTx off (brcmfmac=5): nothing latched, nothing to raise SPI 253 */

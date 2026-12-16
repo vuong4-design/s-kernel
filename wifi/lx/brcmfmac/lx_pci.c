@@ -229,7 +229,7 @@ poller(void *argument)
 {
 	unsigned ms = lx_os_option("brcmfmac_poll_ms");
 	bool restore_pending=false;
-	unsigned empty=0,interval=0;
+	unsigned empty=0,interval=0,p1593_empty=0;
 
 	ms = ms == 0 ? 2 : ms;
 	interval=ms;
@@ -269,6 +269,13 @@ poller(void *argument)
 				lx_os_irq_line_watchdog();
 			continue;
 		}
+		if(!restore_pending && !__atomic_load_n(&lp.exp_fault,__ATOMIC_ACQUIRE) &&
+		   lx_os_option("p1593_wifi_ui_off")!=0){
+			empty=0;p1593_empty=0;interval=ms;
+			(void)lx_os_option("p1593_wifi_quiesced");
+			lx_pause_ms(64);
+			continue;
+		}
 		irqreturn_t r = lp.handler(LX_PCI_IRQ, lp.argument);
 
 		lp.looks++;
@@ -287,6 +294,14 @@ poller(void *argument)
 		}else if(++empty>=8){
 			empty=0;interval=interval<32?interval*2:32;
 		}
+		if(!restore_pending && !__atomic_load_n(&lp.exp_fault,__ATOMIC_ACQUIRE) &&
+		   ms==2 && interval==ms && lx_os_option("p1593_wifi_idle_backoff")!=0){
+			if(r!=IRQ_NONE)p1593_empty=0;
+			else{
+				p1593_empty++;
+				interval=p1593_empty>=32u?16u:p1593_empty>=16u?8u:p1593_empty>=8u?4u:ms;
+			}
+		}else p1593_empty=0;
 		if(restore_pending){(void)lx_os_option("p127_intx_poll_restored");restore_pending=false;}
 		if(interval!=ms)(void)lx_os_option("p148_wifi_slow_poll");
 		unsigned long long before=lx_os_nanoseconds();

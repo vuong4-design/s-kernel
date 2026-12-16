@@ -150,6 +150,8 @@ static inline void hakios_p127_metric(unsigned group,unsigned index,uint64_t val
 #include <sys/sysctl.h>
 #include <sys/hakios.exynos_soc.h>
 #include "hakios.bcm_hci.h"
+#include "hakios.thermal_provider.h"
+#include "hakios.p1593_power.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 
@@ -562,9 +564,11 @@ expander_up(void)
 	return look_expander("2");
 }
 
+static void p1593_bt_hw_resume(void);
 static void
 power_off(const char *why)
 {
+	p1593_bt_hw_resume();
 	if (powered) {
 		say("bt: the chip off (%s): BT_EN low, BT_WAKE low\n", why);
 		if (!pcal_bt_en_bit(PCAL_DAT_OUT, false)) {
@@ -1092,6 +1096,7 @@ bt_scan(void)
 	static const uint8_t le_params[7] = { 1, 0x60, 0x00, 0x30, 0x00, 0, 0 }, le_on[2] = { 1, 1 }, le_off[2] = { 0, 0 };
 	unsigned classic = 0;
 
+	p1593_bt_hw_resume();
 	nseen = 0;
 	nreports = 0;
 	inquiry_done = false;
@@ -1167,6 +1172,7 @@ hakios_bt_console(const char *arg)
 		say("usb: bt scan: one is under way\n");
 		return;
 	}
+	p1593_bt_hw_resume();
 	if (kernel_thread_start(console_scan_thread, NULL, &thread) != KERN_SUCCESS) {
 		OSCompareAndSwap(1, 0, &busy);
 		say("usb: bt scan: no thread for it\n");
@@ -1204,6 +1210,56 @@ static struct p545_hci_mark p545_hci_mark_now(void){
 }
 static bool p127_bt_fault;
 static uint32_t p127_bt_ucon,p127_bt_uintm,p127_bt_errors,p127_bt_empty;
+static LCK_GRP_DECLARE(p1593_bt_grp,"p1593-bt");
+static LCK_MTX_DECLARE(p1593_bt_lock,&p1593_bt_grp);
+static uint32_t p1593_bt_event,p1593_bt_gated,p1593_bt_gates,p1593_bt_empty;
+static uint64_t p1593_bt_sleeps;
+static bool p1593_bt_enabled(void){
+    static int cached=-1;
+    if(cached<0){uint32_t arg=1;(void)PE_parse_boot_argn("p1593",&arg,sizeof(arg));cached=(hakios_p1568_requested()!=0 && arg!=0)?1:0;}
+    return cached!=0;
+}
+static void p1593_bt_wake(void){
+    __atomic_fetch_add(&p1593_bt_event,1u,__ATOMIC_RELEASE);
+    thread_wakeup((event_t)&p1593_bt_event);
+}
+static void p1593_bt_hw_suspend(void){
+    if(!p1593_bt_enabled() || !powered || !uart || !cmu || !peric0 || __atomic_load_n(&p127_bt_attached,__ATOMIC_ACQUIRE))return;
+    lck_mtx_lock(&p1593_bt_lock);
+    if(!__atomic_load_n(&p1593_bt_gated,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p127_bt_attached,__ATOMIC_ACQUIRE)){
+        uint32_t uf=rd(uart,UFSTAT);
+        if((uf&(UFSTAT_RX_COUNT|UFSTAT_RX_FULL|UFSTAT_TX_FULL))==0 && UFSTAT_TX_COUNT(uf)==0){
+            pin_output(peric0,BANK_GPG2,PIN_BT_WAKE,false);
+            for(unsigned i=0;i<sizeof(uart_gates)/sizeof(uart_gates[0]);i++)
+                wr(cmu,uart_gates[i].off,rd(cmu,uart_gates[i].off)&~GATE_MANUAL);
+            (void)rd(cmu,UART_QCH);
+            __atomic_store_n(&p1593_bt_gated,1u,__ATOMIC_RELEASE);
+            __atomic_fetch_add(&p1593_bt_gates,1u,__ATOMIC_RELAXED);
+        }
+    }
+    lck_mtx_unlock(&p1593_bt_lock);
+}
+static void p1593_bt_hw_resume(void){
+    if(!__atomic_load_n(&p1593_bt_gated,__ATOMIC_ACQUIRE))return;
+    lck_mtx_lock(&p1593_bt_lock);
+    if(__atomic_load_n(&p1593_bt_gated,__ATOMIC_ACQUIRE)){
+        if(cmu){
+            for(unsigned i=0;i<sizeof(uart_gates)/sizeof(uart_gates[0]);i++)
+                wr(cmu,uart_gates[i].off,rd(cmu,uart_gates[i].off)|GATE_MANUAL|GATE_ON);
+            (void)rd(cmu,uart_gates[0].off);
+        }
+        if(peric0)pin_output(peric0,BANK_GPG2,PIN_BT_WAKE,true);
+        sleep_ms(5);
+        __atomic_store_n(&p1593_bt_gated,0u,__ATOMIC_RELEASE);
+    }
+    lck_mtx_unlock(&p1593_bt_lock);
+}
+void hakios_p1593_bt_stats_get(unsigned *gated,unsigned *gates,uint64_t *sleeps);
+void hakios_p1593_bt_stats_get(unsigned *gated,unsigned *gates,uint64_t *sleeps){
+    if(gated)*gated=__atomic_load_n(&p1593_bt_gated,__ATOMIC_ACQUIRE);
+    if(gates)*gates=__atomic_load_n(&p1593_bt_gates,__ATOMIC_RELAXED);
+    if(sleeps)*sleeps=__atomic_load_n(&p1593_bt_sleeps,__ATOMIC_RELAXED);
+}
 
 static void
 p127_bt_wake(void)
@@ -1271,10 +1327,40 @@ p127_bt_rx_ready(void)
 {
     return (rd(uart,UFSTAT)&(UFSTAT_RX_COUNT|UFSTAT_RX_FULL))!=0;
 }
+static bool
+p1593_bt_idle_sleep(struct tty *tp)
+{
+    if(!p1593_bt_enabled())return false;
+    tty_lock(tp);
+    bool tty_open=ISSET(tp->t_state,TS_ISOPEN)!=0;
+    bool tx=tty_open && tp->t_outq.c_cc!=0;
+    tty_unlock(tp);
+    if(tx)return false;
+    bool owner=tty_open || kctl_owns!=0;
+    bool busy_other=(busy!=0 && !owner) || scanning;
+    bool gate_hw=false;
+    unsigned wait_ms=p1593_bt_idle_wait_ms(true,owner,busy_other,&p1593_bt_empty,&gate_hw);
+    if(wait_ms<=1u)return false;
+    if(gate_hw && !owner && !busy_other)p1593_bt_hw_suspend();
+    uint32_t seq=__atomic_load_n(&p1593_bt_event,__ATOMIC_ACQUIRE);
+    uint64_t until=0;clock_interval_to_deadline(wait_ms,NSEC_PER_MSEC,&until);
+    if(assert_wait_deadline((event_t)&p1593_bt_event,THREAD_UNINT,until)!=THREAD_WAITING)return true;
+    tty_lock(tp);
+    bool re_open=ISSET(tp->t_state,TS_ISOPEN)!=0;
+    bool re_tx=re_open && tp->t_outq.c_cc!=0;
+    tty_unlock(tp);
+    bool re_owner=re_open || kctl_owns!=0;
+    if(re_tx || (!owner && re_owner) || (hakios_p127_mode()&P127_BT)!=0 ||
+       seq!=__atomic_load_n(&p1593_bt_event,__ATOMIC_ACQUIRE))
+        (void)clear_wait(current_thread(),THREAD_AWAKENED);
+    else __atomic_fetch_add(&p1593_bt_sleeps,1u,__ATOMIC_RELAXED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+    return true;
+}
 static void
 p127_bt_idle(struct tty *tp)
 {
-    if(!__atomic_load_n(&p127_bt_attached,__ATOMIC_ACQUIRE)){sleep_ms(1);return;}
+    if(!__atomic_load_n(&p127_bt_attached,__ATOMIC_ACQUIRE)){if(p1593_bt_idle_sleep(tp))return;sleep_ms(1);return;}
     if(p127_bt_rx_ready()){p127_bt_fallback();sleep_ms(1);return;}
     if(__atomic_load_n(&p127_bt_irq_pending,__ATOMIC_ACQUIRE) && ++p127_bt_empty>=8){p127_bt_fallback();sleep_ms(1);return;}
     uint32_t seq=__atomic_load_n(&p127_bt_event,__ATOMIC_ACQUIRE);
@@ -1307,11 +1393,13 @@ bt_tty_start(__unused struct tty *tp)
 {
 	/* Existing tty lock is not acquired by the wake path. */
 	p127_bt_wake();
+	p1593_bt_wake();
 }
 
 static int
 bt_tty_param(struct tty *tp, struct termios *t)
 {
+	p1593_bt_hw_resume();
 	if (t->c_ospeed != 0 && t->c_ospeed != (speed_t)link_baud && t->c_ospeed >= 9600 && t->c_ospeed <= 4000000) {
 		if (uart_set_baud((uint32_t)t->c_ospeed)) {
 			link_baud = (uint32_t)t->c_ospeed;
@@ -1335,6 +1423,7 @@ bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 		bool owner=ISSET(tp->t_state,TS_ISOPEN) || kctl_owns;
 		tty_unlock(tp);
 		bool wanted=(hakios_p127_mode()&P127_BT)!=0;
+		if(owner || busy || scanning || wanted)p1593_bt_hw_resume();
 		if(!wanted)p127_bt_fault=false;
 		if(__atomic_load_n(&p127_bt_attached,__ATOMIC_ACQUIRE) && (!wanted || !owner))p127_bt_detach();
 		if(wanted && owner && !p127_bt_fault && !__atomic_load_n(&p127_bt_attached,__ATOMIC_ACQUIRE) && !p127_bt_attach())p127_bt_fallback();
@@ -1369,6 +1458,7 @@ bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 #endif
 		}
 		if(out>0)hakios_p126_diag_add(3,(unsigned)out);
+		if(out>0 || in>0)p1593_bt_empty=0;
 		if (out == 0 && in == 0) {
 			p127_bt_idle(tp);
 		}
@@ -1384,6 +1474,7 @@ bt_cu_open(dev_t dev, int flag, __unused int devtype, __unused proc_t p)
 	if (!resident) {
 		return ENXIO;
 	}
+	p1593_bt_hw_resume();
 	tty_lock(tp);
 	if (!ISSET(tp->t_state, TS_ISOPEN)) {
 		if (OSCompareAndSwap(1, 0, &kctl_owns)) {
@@ -1412,6 +1503,7 @@ bt_cu_open(dev_t dev, int flag, __unused int devtype, __unused proc_t p)
 		say("bt: tty: opened (flags %x) by pid %d\n", flag, proc_pid(current_proc()));
 	}
 	tty_unlock(tp);
+	p1593_bt_wake();
 	return error;
 }
 
@@ -1425,6 +1517,7 @@ bt_cu_close(__unused dev_t dev, int flag, __unused int mode, __unused proc_t p)
 	(void)ttyclose(tp);
 	tty_unlock(tp);
 	OSCompareAndSwap(1, 0, &busy);
+	p1593_bt_wake();
 	say("bt: tty: closed\n");
 	return 0;
 }
@@ -1468,8 +1561,8 @@ bt_cu_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
 		error = 0;      /* the modem lines are the UART's own (RTS/CTS by hardware) */
 	}
 	if (error == ENOTTY && cmd == TIOCMGET) {
-		*(int *)data = TIOCM_LE | TIOCM_DTR | TIOCM_RTS | TIOCM_CAR | TIOCM_DSR |
-		    ((rd(uart, UMSTAT) & UMSTAT_CTS) ? TIOCM_CTS : 0);
+		uint32_t cts = !__atomic_load_n(&p1593_bt_gated, __ATOMIC_ACQUIRE) && (rd(uart, UMSTAT) & UMSTAT_CTS) ? TIOCM_CTS : 0;
+		*(int *)data = TIOCM_LE | TIOCM_DTR | TIOCM_RTS | TIOCM_CAR | TIOCM_DSR | (int)cts;
 		error = 0;
 	}
 	tty_unlock(tp);
@@ -1715,6 +1808,7 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 		say("bt: com.apple.uart.bluetooth: refused to pid %d: the UART is in use\n", proc_pid(current_proc()));
 		return EBUSY;
 	}
+	p1593_bt_hw_resume();
 	p545_hci_owner(0,0); /* invalidate the displaced epoch before changing FIFO ownership */
 	kctl_unit = sac->sc_unit;
 	kctl_rx_len = 0;
@@ -1724,6 +1818,7 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 	fifo_reset();
 	p545_hci_owner(sac->sc_unit,(uint32_t)proc_pid(current_proc()));
 	OSCompareAndSwap(0, 1, &kctl_owns);
+	p1593_bt_wake();
 	say("bt: com.apple.uart.bluetooth: connected (unit %u) by pid %d, the chip at %u baud\n", sac->sc_unit,
 	    proc_pid(current_proc()), link_baud);
 	return 0;
@@ -1736,6 +1831,7 @@ kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitin
 		p545_hci_owner(0,0);
 		kctl_unit = 0;
 		OSCompareAndSwap(1, 0, &busy);
+		p1593_bt_wake();
 	}
 	say("bt: com.apple.uart.bluetooth: unit %u closed (%u bytes to the chip, %u from it)\n", unit, kctl_bytes_out,
 	    kctl_bytes_in);
@@ -1752,6 +1848,8 @@ kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mb
 
 	if (!kctl_owns || unit != kctl_unit) {
 		error = ENXIO;
+	} else {
+		p1593_bt_hw_resume();
 	}
 	while (error == 0 && off < len) {
 		size_t n = len - off < sizeof(buf) ? len - off : sizeof(buf);
@@ -1775,6 +1873,7 @@ kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mb
 	p545_hci_end(epoch,error);
 	mbuf_freem(m);
 	p127_bt_wake();
+	p1593_bt_wake();
 	return error;
 }
 

@@ -48,6 +48,21 @@ static LCK_GRP_DECLARE(lx_lock_group, "hakios-lx");
 static LCK_MTX_DECLARE(lx_lock, &lx_lock_group);
 extern int hakios_display_requested_on(void);
 extern bool hakios_p148_guarded_off(void);
+extern unsigned hakios_p1568_requested(void);
+__attribute__((weak)) bool hakios_exynos_pcie_idle_gate(bool gate) { (void)gate; return false; }
+static uint32_t p1593_wifi_ui_off, p1593_wifi_auto_pm_ok;
+static uint64_t p1593_wifi_quiesced;
+static bool p1593_wifi_enabled(void){
+    static int cached=-1;
+    if(cached<0){uint32_t arg=1;(void)PE_parse_boot_argn("p1593",&arg,sizeof(arg));cached=(hakios_p1568_requested()!=0 && arg!=0)?1:0;}
+    return cached!=0;
+}
+void hakios_p1593_wifi_stats_get(unsigned *ui_off,uint64_t *quiesced,unsigned *auto_pm);
+void hakios_p1593_wifi_stats_get(unsigned *ui_off,uint64_t *quiesced,unsigned *auto_pm){
+    if(ui_off)*ui_off=__atomic_load_n(&p1593_wifi_ui_off,__ATOMIC_ACQUIRE);
+    if(quiesced)*quiesced=__atomic_load_n(&p1593_wifi_quiesced,__ATOMIC_RELAXED);
+    if(auto_pm)*auto_pm=__atomic_load_n(&p1593_wifi_auto_pm_ok,__ATOMIC_RELAXED);
+}
 static uint32_t p12_wifi_request,p12_wifi_attached,p12_wifi_fault;
 static uint64_t p12_wifi_events[5];
 /* Only an independent runtime missed/empty IRQ fallback can be local.
@@ -446,6 +461,22 @@ lx_os_option(const char *name)
     if(strcmp(name,"p148_wifi_pm_fail")==0){__atomic_fetch_add(&p148_wifi_pm_fail,1,__ATOMIC_RELAXED);return 0;}
     if(strcmp(name,"p148_wifi_backoff")==0)return __atomic_load_n(&p148_wifi_backoff,__ATOMIC_ACQUIRE) && hakios_p148_guarded_off();
     if(strcmp(name,"p148_wifi_slow_poll")==0){__atomic_fetch_add(&p148_wifi_slow_polls,1,__ATOMIC_RELAXED);return 0;}
+    if(strcmp(name,"p1593_wifi_power_off")==0){
+        if(!p1593_wifi_enabled())return 0;
+        __atomic_store_n(&p1593_wifi_ui_off,1u,__ATOMIC_RELEASE);
+        (void)hakios_exynos_pcie_idle_gate(true);
+        return 1u;
+    }
+    if(strcmp(name,"p1593_wifi_power_on")==0){
+        __atomic_store_n(&p1593_wifi_ui_off,0u,__ATOMIC_RELEASE);
+        (void)hakios_exynos_pcie_idle_gate(false);
+        return 1u;
+    }
+    if(strcmp(name,"p1593_wifi_ui_off")==0)return p1593_wifi_enabled() && __atomic_load_n(&p1593_wifi_ui_off,__ATOMIC_ACQUIRE)!=0;
+    if(strcmp(name,"p1593_wifi_quiesced")==0){__atomic_fetch_add(&p1593_wifi_quiesced,1u,__ATOMIC_RELAXED);return 0;}
+    if(strcmp(name,"p1593_wifi_idle_backoff")==0)return p1593_wifi_enabled()?1u:0u;
+    if(strcmp(name,"p1593_wifi_auto_pm")==0)return (p1593_wifi_enabled() && __atomic_load_n(&p148_wifi_pm,__ATOMIC_ACQUIRE)==0)?1u:0u;
+    if(strcmp(name,"p1593_wifi_pm_applied")==0){__atomic_fetch_add(&p1593_wifi_auto_pm_ok,1u,__ATOMIC_RELAXED);return 0;}
 	if(strcmp(name,"p126_worker_wait")==0){
 		if(hakios_p126_active(P126_WIFI_WORK)){hakios_p126_hit(1);return 1;}
 		return 0;

@@ -111,6 +111,7 @@ static inline void hakios_p126_diag_add(unsigned index,uint64_t count){(void)ind
 #include "hakios.thermal_provider.h"
 #include "hakios.p1555_mag.h"
 #include "hakios.p1592_thermal.h"
+#include "hakios.p1593_power.h"
 #include "hakios.p1547_policy.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -2506,10 +2507,15 @@ static void p12_shub_step(void){
         mach_absolute_time()<__atomic_load_n(&p143_mag_until,__ATOMIC_ACQUIRE);
     if(p1555_mag_auto){int thermal=hakios_thermal_max_mc();if(!hakios_p152_ready() || thermal<=0 || thermal>=65000)mag_quiet=false;}
     if(mag_req && !mag_quiet)__atomic_store_n(&p143_mag_request,0,__ATOMIC_RELEASE);
-    static int p1592_mag_profile=-1;
-    if(p1592_mag_profile<0)p1592_mag_profile=hakios_p1568_requested()?1:0;
+    static int p1592_mag_profile=-1,p1593_mag_profile=-1;
+    if(p1592_mag_profile<0){
+        uint32_t p93_arg=1;(void)PE_parse_boot_argn("p1593",&p93_arg,sizeof(p93_arg));
+        p1592_mag_profile=hakios_p1568_requested()?1:0;
+        p1593_mag_profile=(p1592_mag_profile && p93_arg!=0)?1:0;
+    }
     bool p1592_mag_quiet=p1592_mag_idle_eligible(p1592_mag_profile!=0,(deny&2u)!=0,
-        q_readers==1 && p143_reader_backboard,boot[1],(deny&(16u|32u))!=0,
+        q_readers==1 && p143_reader_backboard,boot[1],
+        p1593_mag_profile?p1593_mag_gnss_busy(deny):(deny&(16u|32u))!=0,
         (deny&(64u|128u))!=0,__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE)!=0 || mag_req);
     lck_mtx_unlock(&shub_lock);
     const uint8_t ids[2]={SSP_GYRO,SSP_MAG};
@@ -2909,6 +2915,9 @@ console_do(void)
 		(void)from_step2();
 	}
 }
+
+unsigned hakios_p1593_mag_rate_get(void);
+unsigned hakios_p1593_mag_rate_get(void){return __atomic_load_n(&p127_shub_rate[SSP_MAG],__ATOMIC_RELAXED);}
 
 void
 hakios_ssp_init(void)

@@ -181,6 +181,8 @@ static inline void hakios_p126_diag_add(unsigned index,uint64_t count){(void)ind
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
+#include "hakios.thermal_provider.h"
+#include "hakios.p1593_power.h"
 #ifndef VM_WIMG_WCOMB
 #define VM_WIMG_WCOMB           0x6     /* osfmk/arm/memory_types.h (not reachable from bsd/dev): Normal, uncached */
 #endif
@@ -1012,6 +1014,13 @@ static volatile uint32_t sink_peak;
 static uint64_t sink_frames, sink_lost, fed_frames, short_periods;
 
 /* From the writer's thread, under hakios.audio.c's lock: never waits */
+static volatile uint64_t p1593_last_sink_us;
+static uint32_t p1593_abox_event;
+void hakios_p1593_abox_wake(void);
+void hakios_p1593_abox_wake(void){
+    __atomic_fetch_add(&p1593_abox_event,1u,__ATOMIC_RELEASE);
+    thread_wakeup((event_t)&p1593_abox_event);
+}
 static uint32_t
 abox_sink(const int16_t *frames, uint32_t count)
 {
@@ -1028,7 +1037,7 @@ abox_sink(const int16_t *frames, uint32_t count)
 	}
 	OSMemoryBarrier();
 	sink_head = head + taken;
-	if(taken)hakios_p127_audio_wake();
+	if(taken){__atomic_store_n(&p1593_last_sink_us,now_us(),__ATOMIC_RELEASE);hakios_p127_audio_wake();hakios_p1593_abox_wake();}
 	sink_frames += taken;
 	sink_lost += count - taken;
 	if (peak > SILENCE) {
@@ -1344,10 +1353,94 @@ p127_abox_resume(void)
     return true;
 }
 
+static uint32_t p1593_abox_paused,p1593_abox_pauses,p1593_abox_resumes,p1593_abox_fault;
+static uint32_t p1593_abox_qmask,p1593_abox_smask;
+static uint64_t p1593_abox_at,p1593_abox_ticks,p1593_stream_boot_us;
+static bool p1593_abox_enabled(void){
+    static int cached=-1;
+    if(cached<0){uint32_t arg=1;(void)PE_parse_boot_argn("p1593",&arg,sizeof(arg));cached=(hakios_p1568_requested()!=0 && arg!=0)?1:0;}
+    return cached!=0;
+}
+static bool p1593_abox_quiet(void){
+    if(!p1593_abox_enabled() || __atomic_load_n(&p1593_abox_fault,__ATOMIC_ACQUIRE))return false;
+    bool other=(hakios_p127_mode()&P127_ABOX)!=0 || __atomic_load_n(&p148_abox_request,__ATOMIC_ACQUIRE)!=0;
+#if __has_include(<kern/hakios_p125.h>)
+    if(__atomic_load_n(&hakios_p12754_hw_observe,__ATOMIC_ACQUIRE)!=0)other=true;
+#endif
+    uint64_t now=now_us();
+    uint64_t boot_el=p1593_stream_boot_us && now>=p1593_stream_boot_us?now-p1593_stream_boot_us:0;
+    uint64_t lsink=__atomic_load_n(&p1593_last_sink_us,__ATOMIC_ACQUIRE);
+    uint64_t since_sink=lsink?(now>=lsink?now-lsink:0):boot_el;
+    uint64_t lsound=last_sound_us;
+    uint64_t since_sound=lsound?(now>=lsound?now-lsound:0):(UINT64_MAX/2u);
+    bool routes_off=!amp_running && !hp_on && !hp_want && p148_capture_idle();
+    return p1593_abox_idle_eligible(true,other,steps==8 && dma==&bypass_dma,
+        sink_head==sink_tail,routes_off,hakios_p126_audio_get(),
+        boot_el,since_sink,since_sound);
+}
+static bool p1593_abox_restore_clocks(void){
+    bool ok=true;
+    if((p1593_abox_smask || p1593_abox_qmask) && (rd(&pmu,PMU_AUD_STATUS)&15u)!=15u){
+        __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);return false;
+    }
+    if(p1593_abox_smask)
+        ok=(poke_bits(&abox,"P1593 SYSPOWER restore",ABOX_SYSPOWER_CTRL,p1593_abox_smask,p1593_abox_smask)&p1593_abox_smask)==p1593_abox_smask;
+    if(ok && p1593_abox_qmask)
+        ok=(poke_bits(&abox,"P1593 QCH restore",ABOX_QCHANNEL_DISABLE,p1593_abox_qmask,p1593_abox_qmask)&p1593_abox_qmask)==p1593_abox_qmask;
+    if(!ok){__atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);return false;}
+    uint64_t at=__atomic_exchange_n(&p1593_abox_at,0,__ATOMIC_ACQ_REL);
+    if(at)__atomic_fetch_add(&p1593_abox_ticks,mach_absolute_time()-at,__ATOMIC_RELAXED);
+    p1593_abox_qmask=p1593_abox_smask=0;
+    return true;
+}
+static bool p1593_abox_release_clocks(void){
+    if(!syspower || rdma_on || uaif_on || (rd(&pmu,PMU_AUD_STATUS)&15u)!=15u || !p148_capture_idle())return true;
+    const uint32_t demand=__atomic_load_n(&p1593_abox_event,__ATOMIC_ACQUIRE);
+    const uint32_t qmask=(QCHANNEL_ACLK|QCHANNEL_BCLK_UAIF1)&~qch_was;
+    const uint32_t smask=1u&~syspower_was;
+    if(!qmask && !smask)return true;
+    if((rd(&abox,ABOX_QCHANNEL_DISABLE)&qmask)!=qmask || (rd(&abox,ABOX_SYSPOWER_CTRL)&smask)!=smask)return true;
+    p1593_abox_qmask=qmask;p1593_abox_smask=smask;
+    bool ok=!qmask || !(poke_bits(&abox,"P1593 QCH release",ABOX_QCHANNEL_DISABLE,qmask,0)&qmask);
+    if(ok && smask)ok=!(poke_bits(&abox,"P1593 SYSPOWER release",ABOX_SYSPOWER_CTRL,smask,0)&smask);
+    if(ok){
+        __atomic_store_n(&p1593_abox_at,mach_absolute_time(),__ATOMIC_RELEASE);
+        if(demand!=__atomic_load_n(&p1593_abox_event,__ATOMIC_ACQUIRE) || !p1593_abox_quiet())
+            return p1593_abox_restore_clocks();
+        return true;
+    }
+    __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);
+    return p1593_abox_restore_clocks();
+}
+static bool p1593_abox_resume(void){
+    if(!p1593_abox_restore_clocks())return false;
+    for(uint32_t p=0;p<PERIODS;p++)fill_period(p,SILENT);
+    if(!dma->prepare(area_pa,RING_BYTES,PERIOD_BYTES))return false;
+    uaif1_enable(true);
+    if(!(rd(&abox,ABOX_UAIF_CTRL0(1))&UAIF_SPK_ENABLE))return false;
+    if(!dma->start() || !(rd(&abox,R0(RDMA_CTRL0))&RDMA_ENABLE))return false;
+    __atomic_store_n(&p1593_abox_paused,0u,__ATOMIC_RELEASE);
+    __atomic_fetch_add(&p1593_abox_resumes,1u,__ATOMIC_RELAXED);
+    return true;
+}
+void hakios_p1593_abox_stats_get(unsigned *paused,unsigned *pauses,unsigned *resumes,uint64_t *paused_ms);
+void hakios_p1593_abox_stats_get(unsigned *paused,unsigned *pauses,unsigned *resumes,uint64_t *paused_ms){
+    uint64_t ticks=__atomic_load_n(&p1593_abox_ticks,__ATOMIC_RELAXED);
+    uint64_t at=__atomic_load_n(&p1593_abox_at,__ATOMIC_ACQUIRE);
+    uint64_t now=mach_absolute_time();
+    if(at && now>at)ticks+=now-at;
+    uint64_t ns=0;absolutetime_to_nanoseconds(ticks,&ns);
+    if(paused)*paused=__atomic_load_n(&p1593_abox_paused,__ATOMIC_ACQUIRE);
+    if(pauses)*pauses=__atomic_load_n(&p1593_abox_pauses,__ATOMIC_RELAXED);
+    if(resumes)*resumes=__atomic_load_n(&p1593_abox_resumes,__ATOMIC_RELAXED);
+    if(paused_ms)*paused_ms=ns/NSEC_PER_MSEC;
+}
+
 static bool
 stream_run(uint64_t tone_until_us, uint64_t until_us)
 {
 	uint64_t start = now_us(), last_report = start, last_volume = 0, clock_from = 0;
+	if (!p1593_stream_boot_us) p1593_stream_boot_us = start;
 	uint64_t read_bytes = 0, read_at_report = 0, refilled = 0, outside = 0;
 	uint32_t next_fill = 0, last_pos = 0, reports = 0;
 	bool moved = false, by_clock = false, muted = false, said_outside = false;
@@ -1535,6 +1628,45 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
                 next_fill=last_pos=0;outside=0;said_outside=false;
                 moved=false;by_clock=false;start=last_report=now_us();
                 p127_resume_pending=true;p127_resume_seen=false;
+                read_at_report=read_bytes;
+                continue;
+            }
+        }
+        if(steps>=8 && !p127_failed && !p127_resume_pending && !by_clock && moved && dma==&bypass_dma &&
+           p1593_abox_quiet()){
+            if(!dma->stop()){
+                __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);
+                if(!(rd(&abox,R0(RDMA_CTRL0))&RDMA_ENABLE)){area_kept=true;return false;}
+            }else{
+                uint64_t stopped_us=0;
+                if(!wait_bits(&abox,R0(RDMA_STATUS),RDMA_PROGRESS,0,DMA_STOP_US,&stopped_us)){
+                    __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);area_kept=true;return false;
+                }
+                spin_us(FIFO_FLUSH_US);
+                uaif1_enable(false);
+                if(rd(&abox,ABOX_UAIF_CTRL0(1))&UAIF_SPK_ENABLE){
+                    __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);
+                }else if(!p1593_abox_release_clocks()){
+                    __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);area_kept=true;return false;
+                }else{
+                    __atomic_store_n(&p1593_abox_paused,1u,__ATOMIC_RELEASE);
+                    __atomic_fetch_add(&p1593_abox_pauses,1u,__ATOMIC_RELAXED);
+                    while(!__atomic_load_n(&p1593_abox_fault,__ATOMIC_ACQUIRE) && p1593_abox_quiet()){
+                        uint32_t seq=__atomic_load_n(&p1593_abox_event,__ATOMIC_ACQUIRE);
+                        uint64_t deadline=0;
+                        clock_interval_to_deadline(100,NSEC_PER_MSEC,&deadline);
+                        if(assert_wait_deadline((event_t)&p1593_abox_event,THREAD_UNINT,deadline)==THREAD_WAITING){
+                            if(!p1593_abox_quiet() || seq!=__atomic_load_n(&p1593_abox_event,__ATOMIC_ACQUIRE))
+                                (void)clear_wait(current_thread(),THREAD_AWAKENED);
+                            (void)thread_block(THREAD_CONTINUE_NULL);
+                        }
+                    }
+                }
+                if(!p1593_abox_resume()){
+                    __atomic_store_n(&p1593_abox_fault,1u,__ATOMIC_RELEASE);area_kept=true;return false;
+                }
+                next_fill=last_pos=0;outside=0;said_outside=false;
+                moved=false;by_clock=false;start=last_report=now_us();
                 read_at_report=read_bytes;
                 continue;
             }
@@ -2091,6 +2223,7 @@ hakios_abox_headphones(bool on)
 	}
 	hp_want = on;
 	hakios_p127_audio_wake();
+	hakios_p1593_abox_wake();
 	for (int i = 0; i < 100 && hp_on != on; i++) {
 		delay_for_interval(2, NSEC_PER_MSEC);
 	}

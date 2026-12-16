@@ -452,7 +452,9 @@ station_up(void)
 	if (c.ndev == NULL || c.wiphy == NULL) {
 		return (ENXIO);
 	}
+	(void)lx_os_option("p1593_wifi_power_on");
 	if ((error = c.ndev->netdev_ops->ndo_open(c.ndev)) != 0) {
+		if (c.offered) (void)lx_os_option("p1593_wifi_power_off");
 		lx_tell("lx: the interface does not come up: %d\n", error);
 		return (error < 0 ? -error : error);
 	}
@@ -497,11 +499,15 @@ station_down(void)
     lx_os_country_readback(0);
 	station_leave();
 	if (c.up && c.ndev != NULL) {
+		(void)lx_os_option("p1593_wifi_power_on");
 		c.ndev->netdev_ops->ndo_stop(c.ndev);
 		c.ndev->flags &= ~IFF_UP;
 		lx_tell("lx: the interface is down\n");
 	}
 	c.up = false;
+	if (c.offered) {
+		(void)lx_os_option("p1593_wifi_power_off");
+	}
 }
 
 /* ---- joining ---------------------------------------------------------------------------------------------- */
@@ -807,6 +813,9 @@ station_join(const struct hakios_sta_join *what)
         (void)lx_os_option(!e && match?"p148_wifi_pm_ok":"p148_wifi_pm_fail");
         lx_tell("lx: p127149 PM gen=%u join=%u mode=%u set=%d get=%d actual=%u match=%u\n",gen,join,pm,e,geterr,actual,match);
 		lx_tell("lx: p127148 PM request=%u result=%d\n",pm,e);
+	}else if(lx_os_option("p1593_wifi_auto_pm") && c.ops->set_power_mgmt!=NULL){
+		int e93=c.ops->set_power_mgmt(c.wiphy,c.ndev,true,200);
+		if(e93==0)(void)lx_os_option("p1593_wifi_pm_applied");
 	}
 	return (0);
 }
@@ -1001,6 +1010,7 @@ lx_cfg_begin(void)
 void
 lx_cfg_stop(void)
 {
+	(void)lx_os_option("p1593_wifi_power_on");
 	if (c.offered) {
 		lx_os_station(NULL);
 		c.offered = false;

@@ -55,6 +55,7 @@
 #include <vm/vm_kern.h>
 
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
+__attribute__((weak)) void hakios_p1593_abox_wake(void) {}
 
 #define CHUNK_FRAMES    1024            /* what one pass of write() moves */
 #define QUIET_MS        500             /* no write for this long: the writer has stopped */
@@ -305,6 +306,7 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 		uint32_t state=*(uint32_t *)data;
 		if(state>2)return EINVAL;
 		hakios_p126_audio_set(state);
+		if(state==2)hakios_p1593_abox_wake();
 		return 0;
 	}
 #endif
@@ -464,6 +466,7 @@ input_open(__unused dev_t dev, __unused int flags, __unused int type, __unused s
 #if __has_include(<kern/hakios_p125.h>)
 	hakios_p127_audio_wake();
 #endif
+	hakios_p1593_abox_wake();
 	return 0;
 }
 
@@ -475,6 +478,7 @@ input_close(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 #if __has_include(<kern/hakios_p125.h>)
 	hakios_p127_audio_wake();
 #endif
+	hakios_p1593_abox_wake();
 	return 0;
 }
 
