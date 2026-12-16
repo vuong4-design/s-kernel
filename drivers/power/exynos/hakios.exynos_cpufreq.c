@@ -1475,7 +1475,8 @@ p1596_mif676_stats(__unused struct sysctl_oid *o, __unused void *a, __unused int
 	    mfc_off, mfc_gates, mfc_wakes,
 	    hakios_p1595_mfc_skip_get(),
 	    hakios_p1596_mfc_dbg_get());
-	return sysctl_handle_string(oidp, out, 0, req);
+	if (req->newptr) return EPERM;
+	return SYSCTL_OUT(req, out, strlen(out) + 1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1596_mif676_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1596_mif676_stats,"A","P1596 static-screen MIF 676 MHz DVFS, high residency, 598 MHz storm cap and MFC idle QCH gate");
 extern uint64_t hakios_p1568_shadow_reason(unsigned which);
