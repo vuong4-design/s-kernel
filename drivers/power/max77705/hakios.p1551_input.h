@@ -8,7 +8,14 @@
 static bool p1556_input_profile,p1558_input_profile,p1559_input_profile,p1562_input_profile;
 static unsigned p1559_audit_battery_reason;
 static unsigned p1556_renewals,p1556_detail,p1556_sessions;
+#if __has_include("hakios.p1594_bus.h")
+#include "hakios.p1594_bus.h"
+#else
+#include "../exynos/hakios.p1594_bus.h"
+#endif
 static struct p1592_chg_hyst p1592_chg_hyst_st;
+static unsigned p1594_chg_saves;
+static bool p1594_chg_nearfull_flag;
 static bool p1551_used,p1551_active,p1551_raised,p1551_rollback_attempted,p1551_rollback_verified,p1551_fault;
 static unsigned p1551_guard,p1551_stable,p1551_ma;
 static uint64_t p1551_candidate_epoch,p1551_candidate_usb,p1551_lease_usb,p1551_deadline_at,p1551_pub,p1551_last_monitor,p1551_battery_at,p1551_pub_at,p1551_seq;
@@ -40,6 +47,7 @@ static unsigned p1551_check(const struct p1549_snapshot *x,uint8_t c12,bool c12_
     }else if(!c12_ok || (c12&0x60u)!=0x20u)why|=32u;
     int hottest=hakios_thermal_max_mc();
     if(!hakios_p152_ready() || hakios_p152_state()!=0 || hottest<1000 || (p1591_input_profile?(hottest>=P1592_CHG_TRIP_MC):(hottest>=67000)))why|=64u;
+    if(p1594_chg_nearfull_warm(p1591_input_profile,x->i.valid && x->i.temp_valid,x->i.soc>0?(unsigned)x->i.soc:0u,x->i.uv>0?(uint32_t)x->i.uv:0u,hottest,x->i.temp)){why|=64u;p1594_chg_nearfull_flag=true;}else p1594_chg_nearfull_flag=false;
     if(p1549_st.terminal || p1549_st.io_fault || p1549_st.expired || p1549_st.hot ||
        p1549_st.cold || p1549_st.owned_off || !(x->i.c00&1u))why|=128u;
     if(!p1549_last_kick || x->i.seconds<p1549_last_kick || x->i.seconds-p1549_last_kick>30u)why|=256u;
@@ -69,6 +77,7 @@ static void p1551_rollback(unsigned why){
         }
     }
     if(!p1551_rollback_verified){p1551_fault=true;p1549_st.io_fault=true;}
+    if(p1594_chg_nearfull_flag && why==64u && p1551_rollback_verified)__atomic_fetch_add(&p1594_chg_saves,1u,__ATOMIC_RELAXED);
     say("p1551-input: rollback why=%u verified=%u fault=%u input_ma=%u\n",
         why,p1551_rollback_verified,p1551_fault,p1551_ma);
     p1551_publish();
@@ -145,6 +154,7 @@ static void p1551_try(const struct hakios_battery_state *b,bool battery_ok){
             !__atomic_load_n(p1591_irq_block_slot(),__ATOMIC_ACQUIRE) &&
             hakios_p152_ready() && hakios_p152_state()==0;
         int hottest_rearm=hakios_thermal_max_mc();
+        therm_only=p1594_chg_rearm_eligible(therm_only,x.i.soc>0?(unsigned)x.i.soc:0u,hottest_rearm);
         if(p1592_chg_hyst_should_rearm(&p1592_chg_hyst_st,now_ns/1000000ull,
            therm_only,hottest_rearm,x.i.temp,(x.i.ok&0x80u)!=0,x.i.temp_valid)){
             p1551_used=p1551_raised=p1551_rollback_attempted=p1551_rollback_verified=false;
@@ -321,4 +331,6 @@ static int p1591_charger_stats(__unused struct sysctl_oid *o,__unused void *a,__
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1591_charger_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1591_charger_stats,"A","P1591 VSAFE0V fix, Sink PD19 WDT decoupling and 900mA input lease");
+unsigned hakios_p1594_chg_saves_get(void);
+unsigned hakios_p1594_chg_saves_get(void){return __atomic_load_n(&p1594_chg_saves,__ATOMIC_RELAXED);}
 #endif

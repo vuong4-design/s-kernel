@@ -169,6 +169,7 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p1546_policy.h"
 #include "hakios.p1592_thermal.h"
 #include "hakios.p1593_power.h"
+#include "hakios.p1594_bus.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -288,8 +289,26 @@ static uint32_t p12_cpu_mode, p12_frame_streak;
 static uint64_t p12_late_until;
 static uint64_t p12_eligible_windows, p12_scaled_windows, p12_touch_bypass,
     p12_late_bypass, p12_static_bypass;
-static bool p1593_on;
+static bool p1593_on, p1594_on;
 static uint64_t p1593_active_last, p1593_static_frames_ignored, p1593_bg_storm_clamps;
+static struct p1594_fg_tracker p1594_fg_st;
+static struct p1594_bus_state p1594_bus_st = {
+	false, false, 0u, 0u, 0u,
+	P1594_INT_AWAKE_KHZ, P1594_DISP_AWAKE_KHZ, P1594_FSYS0_AWAKE_KHZ
+};
+static LCK_GRP_DECLARE(p1594_bus_grp, "p1594-bus");
+static LCK_MTX_DECLARE(p1594_bus_lock, &p1594_bus_grp);
+static thread_call_t p1594_bus_wake_call;
+static unsigned p1594_bus_active, p1594_bus_scaled, p1594_bus_wake_req;
+static uint32_t p1594_pub_big_floor = P1594_BIG_DEFAULT_FLOOR_KHZ;
+static uint32_t p1594_pub_int_khz = P1594_INT_AWAKE_KHZ;
+static uint32_t p1594_pub_disp_khz = P1594_DISP_AWAKE_KHZ;
+static uint32_t p1594_pub_fsys0_khz = P1594_FSYS0_AWAKE_KHZ;
+static unsigned p1594_pub_enters, p1594_pub_wakes, p1594_pub_fault;
+static uint64_t p1594_bus_enter_at, p1594_bus_total_ns, p1594_storm_lit_clamps;
+extern boolean_t ml_at_interrupt_context(void);
+void hakios_p1594_bus_wake_sync(void);
+static void p1594_bus_wake_async(void);
 
 static uint32_t touch_count, frame_count;       /* this second's, for the summary */
 static uint32_t boost_raises;                   /* this second's: times a boost raised a cluster's rate */
@@ -487,6 +506,7 @@ hakios_exynos_cpufreq_touch(void)
 	__atomic_store_n(&p12_frame_streak, 0, __ATOMIC_RELEASE);
 	before = __atomic_exchange_n(&touch_last, now, __ATOMIC_RELEASE);
 	__atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE);
+	p1594_bus_wake_async();
 	hakios_p124_gpu_touch();
 	hakios_p127_stop(7);
 	if(__atomic_load_n(&p124_cpu_mode,__ATOMIC_RELAXED)<=2)
@@ -517,7 +537,7 @@ hakios_exynos_cpufreq_fingers(uint32_t down)
 	}
 	now = mach_absolute_time();
 	before = __atomic_exchange_n(&fingers, down, __ATOMIC_RELEASE);
-	if (down != 0) { __atomic_store_n(&p12_frame_streak, 0, __ATOMIC_RELEASE); __atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE); }
+	if (down != 0) { __atomic_store_n(&p12_frame_streak, 0, __ATOMIC_RELEASE); __atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE); p1594_bus_wake_async(); }
 	if (before == 0 && down != 0) {
 		hakios_p124_gpu_touch();
 		if(__atomic_load_n(&p124_cpu_mode,__ATOMIC_RELAXED)<=2)
@@ -599,6 +619,7 @@ hakios_exynos_cpufreq_frame(void)
 		if (p1593_frame_is_moving(p93_gap_ns / NSEC_PER_MSEC)) {
 			p93_moving = true;
 			__atomic_store_n(&p1593_active_last, now, __ATOMIC_RELEASE);
+			p1594_bus_wake_async();
 		} else if (p1593_on) {
 			__atomic_fetch_add(&p1593_static_frames_ignored, 1u, __ATOMIC_RELAXED);
 		}
@@ -1028,6 +1049,216 @@ static int p1593_power_stats(__unused struct sysctl_oid *o,__unused void *a,__un
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1593_power_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1593_power_stats,"A","P1593 idle hardware power gates, static-frame filter and daemon storm clamp");
+bool hakios_p1594_acpm_clean(void);
+bool hakios_p1594_cmu_live_khz(uint32_t *i,uint32_t *d,uint32_t *f);
+uint64_t hakios_p1594_dpu_psr_idle_ms(uint64_t now);
+bool hakios_p1594_gpu_is_off(void);
+bool hakios_p1594_mfc_is_idle(void);
+void hakios_p1594_mfc_stats_get(unsigned *off,unsigned *gates,unsigned *wakes);
+unsigned hakios_p1594_chg_saves_get(void);
+__attribute__((weak)) bool hakios_p1594_acpm_clean(void){return false;}
+__attribute__((weak)) bool hakios_p1594_cmu_live_khz(uint32_t *i,uint32_t *d,uint32_t *f){if(i)*i=0;if(d)*d=0;if(f)*f=0;return false;}
+__attribute__((weak)) uint64_t hakios_p1594_dpu_psr_idle_ms(uint64_t now){(void)now;return 0;}
+__attribute__((weak)) bool hakios_p1594_gpu_is_off(void){return false;}
+__attribute__((weak)) bool hakios_p1594_mfc_is_idle(void){return true;}
+__attribute__((weak)) void hakios_p1594_mfc_stats_get(unsigned *off,unsigned *gates,unsigned *wakes){if(off)*off=0;if(gates)*gates=0;if(wakes)*wakes=0;}
+__attribute__((weak)) unsigned hakios_p1594_chg_saves_get(void){return 0;}
+extern unsigned hakios_p12712_ufs_state(void);
+
+static void
+p1594_bus_publish_locked(void)
+{
+	__atomic_store_n(&p1594_pub_int_khz, p1594_bus_st.int_khz, __ATOMIC_RELAXED);
+	__atomic_store_n(&p1594_pub_disp_khz, p1594_bus_st.disp_khz, __ATOMIC_RELAXED);
+	__atomic_store_n(&p1594_pub_fsys0_khz, p1594_bus_st.fsys0_khz, __ATOMIC_RELAXED);
+	__atomic_store_n(&p1594_pub_enters, p1594_bus_st.enters, __ATOMIC_RELAXED);
+	__atomic_store_n(&p1594_pub_wakes, p1594_bus_st.wakes, __ATOMIC_RELAXED);
+	__atomic_store_n(&p1594_pub_fault, (unsigned)p1594_bus_st.fault, __ATOMIC_RELAXED);
+}
+
+static void
+p1594_bus_restore_locked(void)
+{
+	uint64_t now, enter;
+	int e_fsys = 0, e_int = 0, e_disp = 0;
+	bool was_scaled = p1594_bus_st.scaled;
+	bool any_lowered = was_scaled ||
+	    p1594_bus_st.fsys0_khz != P1594_FSYS0_AWAKE_KHZ ||
+	    p1594_bus_st.int_khz != P1594_INT_AWAKE_KHZ ||
+	    p1594_bus_st.disp_khz != P1594_DISP_AWAKE_KHZ;
+
+	if (!any_lowered) {
+		__atomic_store_n(&p1594_bus_scaled, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&p1594_bus_active, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&p1594_bus_wake_req, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	if (p1594_bus_st.fsys0_khz != P1594_FSYS0_AWAKE_KHZ)
+		e_fsys = hakios_acpm_dvfs_set(6u, P1594_FSYS0_AWAKE_KHZ);
+	if (p1594_bus_st.int_khz != P1594_INT_AWAKE_KHZ)
+		e_int = hakios_acpm_dvfs_set(1u, P1594_INT_AWAKE_KHZ);
+	if (p1594_bus_st.disp_khz != P1594_DISP_AWAKE_KHZ)
+		e_disp = hakios_acpm_dvfs_set(8u, P1594_DISP_AWAKE_KHZ);
+	now = mach_absolute_time();
+	enter = __atomic_exchange_n(&p1594_bus_enter_at, 0ull, __ATOMIC_ACQ_REL);
+	if (enter && now > enter) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - enter, &ns);
+		__atomic_fetch_add(&p1594_bus_total_ns, ns, __ATOMIC_RELAXED);
+	}
+	p1594_bus_st.scaled = false;
+	p1594_bus_st.quiet_windows = 0u;
+	if (was_scaled)
+		p1594_bus_st.wakes++;
+	p1594_bus_st.fsys0_khz = P1594_FSYS0_AWAKE_KHZ;
+	p1594_bus_st.int_khz = P1594_INT_AWAKE_KHZ;
+	p1594_bus_st.disp_khz = P1594_DISP_AWAKE_KHZ;
+	if (e_fsys != 0 || e_int != 0 || e_disp != 0)
+		p1594_bus_st.fault = true;
+	__atomic_store_n(&p1594_bus_scaled, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p1594_bus_active, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p1594_bus_wake_req, 0u, __ATOMIC_RELEASE);
+	p1594_bus_publish_locked();
+}
+
+static void
+p1594_bus_enter_locked(void)
+{
+	int e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0;
+
+	if (p1594_bus_st.scaled || p1594_bus_st.fault ||
+	    __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u ||
+	    !hakios_p1594_acpm_clean())
+		return;
+	__atomic_store_n(&p1594_bus_active, 1u, __ATOMIC_RELEASE);
+	e1 = hakios_acpm_dvfs_set(8u, P1594_DISP_IDLE_KHZ);
+	if (e1 == 0)
+		p1594_bus_st.disp_khz = P1594_DISP_IDLE_KHZ;
+	if (e1 == 0 && __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u) {
+		p1594_bus_restore_locked();
+		return;
+	}
+	if (e1 == 0) {
+		e2 = hakios_acpm_dvfs_set(1u, P1594_INT_MID_KHZ);
+		if (e2 == 0)
+			p1594_bus_st.int_khz = P1594_INT_MID_KHZ;
+	}
+	if (e1 == 0 && e2 == 0 && __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u) {
+		p1594_bus_restore_locked();
+		return;
+	}
+	if (e1 == 0 && e2 == 0) {
+		e3 = hakios_acpm_dvfs_set(1u, P1594_INT_IDLE_KHZ);
+		if (e3 == 0)
+			p1594_bus_st.int_khz = P1594_INT_IDLE_KHZ;
+	}
+	if (e1 == 0 && e2 == 0 && e3 == 0 && __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u) {
+		p1594_bus_restore_locked();
+		return;
+	}
+	if (e1 == 0 && e2 == 0 && e3 == 0) {
+		e4 = hakios_acpm_dvfs_set(6u, P1594_FSYS0_MID_KHZ);
+		if (e4 == 0)
+			p1594_bus_st.fsys0_khz = P1594_FSYS0_MID_KHZ;
+	}
+	if (e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0 && __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u) {
+		p1594_bus_restore_locked();
+		return;
+	}
+	if (e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0) {
+		e5 = hakios_acpm_dvfs_set(6u, P1594_FSYS0_IDLE_KHZ);
+		if (e5 == 0)
+			p1594_bus_st.fsys0_khz = P1594_FSYS0_IDLE_KHZ;
+	}
+	if (e1 != 0 || e2 != 0 || e3 != 0 || e4 != 0 || e5 != 0 ||
+	    !hakios_p1594_acpm_clean()) {
+		p1594_bus_st.fault = true;
+		p1594_bus_restore_locked();
+		return;
+	}
+	p1594_bus_st.scaled = true;
+	p1594_bus_st.enters++;
+	__atomic_store_n(&p1594_bus_enter_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	__atomic_store_n(&p1594_bus_scaled, 1u, __ATOMIC_RELEASE);
+	p1594_bus_publish_locked();
+	if (__atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u)
+		p1594_bus_restore_locked();
+}
+
+void
+hakios_p1594_bus_wake_sync(void)
+{
+	if (__atomic_load_n(&p1594_bus_active, __ATOMIC_ACQUIRE) == 0u)
+		return;
+	__atomic_store_n(&p1594_bus_wake_req, 1u, __ATOMIC_RELEASE);
+	if (ml_at_interrupt_context()) {
+		if (p1594_bus_wake_call)
+			thread_call_enter(p1594_bus_wake_call);
+		return;
+	}
+	lck_mtx_lock(&p1594_bus_lock);
+	p1594_bus_restore_locked();
+	lck_mtx_unlock(&p1594_bus_lock);
+}
+
+static void
+p1594_bus_wake_worker(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	lck_mtx_lock(&p1594_bus_lock);
+	if (p1594_bus_st.scaled || __atomic_load_n(&p1594_bus_active, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u)
+		p1594_bus_restore_locked();
+	lck_mtx_unlock(&p1594_bus_lock);
+}
+
+static void
+p1594_bus_wake_async(void)
+{
+	if (__atomic_load_n(&p1594_bus_active, __ATOMIC_ACQUIRE) == 0u)
+		return;
+	__atomic_store_n(&p1594_bus_wake_req, 1u, __ATOMIC_RELEASE);
+	if (p1594_bus_wake_call)
+		thread_call_enter(p1594_bus_wake_call);
+}
+
+static int
+p1594_bus_stats(__unused struct sysctl_oid *o, __unused void *a, __unused int b, struct sysctl_req *req)
+{
+	if (req->newptr)
+		return EPERM;
+	uint32_t cmu_i = 0, cmu_d = 0, cmu_f = 0;
+	unsigned mfc_off = 0, mfc_gates = 0, mfc_wakes = 0;
+	uint64_t total_ns = __atomic_load_n(&p1594_bus_total_ns, __ATOMIC_RELAXED);
+	(void)hakios_p1594_cmu_live_khz(&cmu_i, &cmu_d, &cmu_f);
+	hakios_p1594_mfc_stats_get(&mfc_off, &mfc_gates, &mfc_wakes);
+	if (__atomic_load_n(&p1594_bus_scaled, __ATOMIC_ACQUIRE) != 0u) {
+		uint64_t enter = __atomic_load_n(&p1594_bus_enter_at, __ATOMIC_ACQUIRE), now = mach_absolute_time(), cur = 0;
+		if (enter && now > enter) {
+			absolutetime_to_nanoseconds(now - enter, &cur);
+			total_ns += cur;
+		}
+	}
+	char out[464];
+	snprintf(out, sizeof(out),
+	    "version=1 enabled=%u bus_scaled=%u int_khz=%u disp_khz=%u fsys0_khz=%u cmu_int_khz=%u cmu_disp_khz=%u cmu_fsys0_khz=%u bus_enters=%u bus_wakes=%u bus_ms=%llu bus_fault=%u mfc_pd_off=%u mfc_gates=%u mfc_wakes=%u big_floor_khz=%u fg_sticky_saves=%llu storm_lit_clamps=%llu chg_saves=%u scope=p1594_static_bus_dvfs_and_mfc_gate",
+	    (unsigned)p1594_on,
+	    __atomic_load_n(&p1594_bus_scaled, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&p1594_pub_int_khz, __ATOMIC_RELAXED),
+	    __atomic_load_n(&p1594_pub_disp_khz, __ATOMIC_RELAXED),
+	    __atomic_load_n(&p1594_pub_fsys0_khz, __ATOMIC_RELAXED),
+	    cmu_i, cmu_d, cmu_f,
+	    __atomic_load_n(&p1594_pub_enters, __ATOMIC_RELAXED),
+	    __atomic_load_n(&p1594_pub_wakes, __ATOMIC_RELAXED),
+	    (unsigned long long)(total_ns / NSEC_PER_MSEC),
+	    __atomic_load_n(&p1594_pub_fault, __ATOMIC_RELAXED),
+	    mfc_off, mfc_gates, mfc_wakes,
+	    __atomic_load_n(&p1594_pub_big_floor, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&p1594_fg_st.sticky_saves, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&p1594_storm_lit_clamps, __ATOMIC_RELAXED),
+	    hakios_p1594_chg_saves_get());
+	return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1594_bus_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1594_bus_stats,"A","P1594 static-screen ACPM bus DVFS, MFC PD gate and storm containment");
 extern uint64_t hakios_p1568_shadow_reason(unsigned which);
 static int p1568_span_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(req->newptr)return EPERM;
@@ -1459,20 +1690,28 @@ ceiling_now(struct cluster *c)
         uint32_t p92_cap=c==&clusters[1]?p1592_therm_big_cap_khz(p92_lvl):p1592_therm_lit_cap_khz(p92_lvl);
         if(p92_cap)max=MIN(max,p92_cap);
         if(p1593_on && gov_policy==2){
-            uint64_t now93=mach_absolute_time();
+            uint64_t now93=mach_absolute_time(), up94_ns=0;
+            absolutetime_to_nanoseconds(now93,&up94_ns);
             bool fg93_ok=p1566_on && p1567_raw_good[0]==4 && p1566_good[0]>0 &&
                 p1567_raw_good[1]==4 && p1566_good[1]>0;
             int32_t soc93=hakios_thermal_max_mc();
-            uint32_t bg93_cap=c==&clusters[1]
-                ?p1593_bg_storm_big_cap_khz(true,p1592_park.parked,interactive(now93),
-                    __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),fg93_ok,
-                    p1566_fg[0],p1566_fg[1],soc93)
-                :p1593_bg_storm_lit_cap_khz(true,p1592_park.parked,interactive(now93),
-                    __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),fg93_ok,
-                    p1566_fg[0],p1566_fg[1],clusters[0].load,soc93);
+            bool intr93=interactive(now93);
+            uint32_t fng93=__atomic_load_n(&fingers,__ATOMIC_ACQUIRE);
+            uint32_t bg93_cap=p1594_on
+                ?(c==&clusters[1]
+                    ?p1594_bg_storm_big_cap_khz(true,p1592_park.parked,intr93,fng93,p1594_fg_st.high_fg_streak)
+                    :p1594_bg_storm_lit_cap_khz(true,p1592_park.parked,intr93,fng93,p1594_fg_st.high_fg_streak,
+                        clusters[0].load,up94_ns/NSEC_PER_MSEC,soc93))
+                :(c==&clusters[1]
+                    ?p1593_bg_storm_big_cap_khz(true,p1592_park.parked,intr93,fng93,fg93_ok,
+                        p1566_fg[0],p1566_fg[1],soc93)
+                    :p1593_bg_storm_lit_cap_khz(true,p1592_park.parked,intr93,fng93,fg93_ok,
+                        p1566_fg[0],p1566_fg[1],clusters[0].load,soc93));
             if(bg93_cap && max>bg93_cap){
                 max=bg93_cap;
                 __atomic_fetch_add(&p1593_bg_storm_clamps,1u,__ATOMIC_RELAXED);
+                if(c==&clusters[0] && p1594_on)
+                    __atomic_fetch_add(&p1594_storm_lit_clamps,1u,__ATOMIC_RELAXED);
             }
         }
     }
@@ -2181,13 +2420,21 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 		        !p124_cpu_active(now) && !hakios_p127_mode() && !p1533_busy() && !p1277_auto_blocks();
 		    bool p93_fg_ok = p1566_on && p1567_raw_good[0] == 4 && p1566_good[0] > 0 &&
 		        p1567_raw_good[1] == 4 && p1566_good[1] > 0;
-		    stock_cores = p1593_on
-		        ? p1593_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
-		            __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
-		            p93_fg_ok, p1566_fg[0], p1566_fg[1], clusters[0].load, c->sum_now, stock_cores)
-		        : p1592_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
-		            __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
-		            clusters[0].load, c->sum_now, stock_cores);
+		    uint32_t eff_fg_lit = p1566_fg[0], eff_fg_big = p1566_fg[1];
+		    bool eff_fg_ok = p1594_on
+		        ? p1594_fg_update(&p1594_fg_st, p93_fg_ok, p1566_fg[0], p1566_fg[1], &eff_fg_lit, &eff_fg_big)
+		        : p93_fg_ok;
+		    stock_cores = p1594_on
+		        ? p1594_idle_big_cores(&p1592_park, &p1594_fg_st, eff_fg_ok, eff_fg_lit, eff_fg_big,
+		            p92_ok, p92_qns / NSEC_PER_MSEC, __atomic_load_n(&fingers, __ATOMIC_ACQUIRE),
+		            interactive(now), c->boost_floor, clusters[0].load, c->sum_now, stock_cores)
+		        : (p1593_on
+		            ? p1593_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
+		                __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
+		                p93_fg_ok, p1566_fg[0], p1566_fg[1], clusters[0].load, c->sum_now, stock_cores)
+		            : p1592_idle_big_cores(&p1592_park, p92_ok, p92_qns / NSEC_PER_MSEC,
+		                __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now), c->boost_floor,
+		                clusters[0].load, c->sum_now, stock_cores));
 		    if (p1593_on && p1592_park.parked && p93_fg_ok &&
 		        (clusters[0].load >= 55u || c->sum_now >= 40u) &&
 		        p1566_fg[0] <= (uint32_t)P1593_FG_IDLE_MAX_LOAD &&
@@ -2255,6 +2502,11 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 	        __atomic_load_n(&p152_start_done,__ATOMIC_ACQUIRE)!=0,hakios_p124_ufs_safe(),
 	        p13_ufs_block_floor(),trial!=0 || p127!=0 || p1533_busy() || p1277_auto_blocks());
 	    __atomic_store_n(&p1592_pub_lit_floor,floor,__ATOMIC_RELAXED);
+	}
+	if(c==&clusters[1] && p1594_on){
+	    floor=p1594_big_idle_floor_khz(floor,gov_policy==2,p1592_park.parked,
+	        interactive(now),__atomic_load_n(&fingers,__ATOMIC_ACQUIRE));
+	    __atomic_store_n(&p1594_pub_big_floor,floor,__ATOMIC_RELAXED);
 	}
     /* P1566 changes only the rate input, not the safety/load/parking state.
      * Unknown CPU accounting, any real interactive floor or floor experiment
@@ -3126,6 +3378,9 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
     p1566_on=hakios_p1566_requested()!=0;
     p1568_on=hakios_p1568_requested()!=0;
     p1593_on=p1463_repair_boot && p1568_on;
+    p1594_on=p1593_on;
+    if(p1594_on && !p1594_bus_wake_call)
+        p1594_bus_wake_call=thread_call_allocate(p1594_bus_wake_worker,NULL);
     uint32_t p1566_bigmask=0;
     if(p1566_on){
         const ml_topology_info_t *top=ml_get_topology_info();
@@ -3217,6 +3472,26 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 				__atomic_store_n(&p1592_pub_lvl, p92_lvl, __ATOMIC_RELAXED);
 				__atomic_store_n(&p1592_pub_trips, p1592_therm.trips, __ATOMIC_RELAXED);
 				__atomic_store_n(&p1592_pub_releases, p1592_therm.releases, __ATOMIC_RELAXED);
+			}
+			if (p1594_on && gov_policy == 2) {
+				uint64_t p94_last = MAX(__atomic_load_n(&p1593_active_last, __ATOMIC_ACQUIRE),
+				    __atomic_load_n(&touch_last, __ATOMIC_ACQUIRE));
+				uint64_t p94_qns = 0;
+				if (p94_last && now >= p94_last) absolutetime_to_nanoseconds(now - p94_last, &p94_qns);
+				else if (!p94_last) absolutetime_to_nanoseconds(now, &p94_qns);
+				bool ufs_busy94 = hakios_p124_ufs_busy() || hakios_p12712_ufs_state() != 0u;
+				bool raw_ok94 = p1594_bus_raw_eligible(true,
+				    __atomic_load_n(&p152_start_done, __ATOMIC_ACQUIRE) != 0 && hakios_p152_ready() != 0,
+				    hakios_p1594_acpm_clean(), p1594_bus_st.fault,
+				    __atomic_load_n(&fingers, __ATOMIC_ACQUIRE), interactive(now),
+				    p94_qns / NSEC_PER_MSEC, hakios_p1594_dpu_psr_idle_ms(now),
+				    hakios_p1594_gpu_is_off(), hakios_p1594_mfc_is_idle(), ufs_busy94);
+				lck_mtx_lock(&p1594_bus_lock);
+				unsigned act94 = p1594_bus_eval(&p1594_bus_st, raw_ok94,
+				    __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u);
+				if (act94 == 1u) p1594_bus_enter_locked();
+				else if (act94 == 2u) p1594_bus_restore_locked();
+				lck_mtx_unlock(&p1594_bus_lock);
 			}
 			ocp_poll();
 			p125_guard(); /* only revokes read-only probe, no DVFS override */

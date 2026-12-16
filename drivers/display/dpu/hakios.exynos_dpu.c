@@ -1212,9 +1212,11 @@ bool hakios_p1278_dpu_capture(struct p1278_dpu_state *s){
     bool ok=mode==2 && rd(decon,0x230)==s->path && rd(decon,WIN_START(win))==s->start && rd(decon,WIN_END(win))==s->end;
     lck_spin_unlock(&psr_lock);if(own)lck_mtx_unlock(&p1278_transition_lock);return ok;
 }
+extern void hakios_p1594_bus_wake_sync(void);
 static void
 psr_wake(void)
 {
+    hakios_p1594_bus_wake_sync();
     lck_spin_lock(&psr_lock);
     psr_last_frame=mach_absolute_time();
     (void)psr_release_locked();
@@ -2049,4 +2051,23 @@ hakios_scanout_attach(int want, const uint64_t *phys, unsigned count, uint32_t w
 	    want == 2 ? "VGF0's scaler" : "this mode");
 	nbuffers = 0;
 	return -1;
+}
+
+uint64_t hakios_p1594_dpu_psr_idle_ms(uint64_t now);
+uint64_t hakios_p1594_dpu_psr_idle_ms(uint64_t now)
+{
+	uint64_t ns = 0, out = 0;
+	int disp_on = hakios_display_requested_on();
+
+	lck_spin_lock(&psr_lock);
+	if (probed > 0 && mode == 2 && !p1278_hold && !p1278_hold_fault && !p1462_closed()) {
+		if (disp_on == 0) {
+			out = 10000ULL;
+		} else if (psr_owner != 0 && psr_last_frame != 0 && now >= psr_last_frame) {
+			absolutetime_to_nanoseconds(now - psr_last_frame, &ns);
+			out = ns / NSEC_PER_MSEC;
+		}
+	}
+	lck_spin_unlock(&psr_lock);
+	return out;
 }

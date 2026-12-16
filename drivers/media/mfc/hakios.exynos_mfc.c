@@ -247,6 +247,10 @@ static uint8_t *mem;                    /* the 128 MB, write-combined */
 static uint32_t steps;
 static int dead;                        /* a step failed: the block is not used again this boot */
 static int fw_up;
+static uint8_t *p1594_fw_code, *p1594_fw_backup;
+static uint32_t p1594_fw_size;
+static bool p1594_mfc_pd_off;
+static unsigned p1594_mfc_gates, p1594_mfc_wakes;
 static bool mfc_close_clean=true,mfc_crc_ok;
 static lck_mtx_t *mfc_lock;
 
@@ -438,6 +442,10 @@ static void
 mfc_interrupt(void *context __unused, uint32_t intid __unused)
 {
 	if(!p545_mfc_irq_enter())return;
+	if (__atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE)) {
+		__atomic_fetch_sub(&p545_mfc_irq_gate, 1, __ATOMIC_RELEASE);
+		return;
+	}
 	if (R(RISC2HOST_INT) != 0) {
 		irq_error = R(ERROR_CODE);
 		irq_answer = R(RISC2HOST_CMD) & R2H_MASK;
@@ -999,6 +1007,12 @@ firmware_start(void)
 	code = mfc_alloc(FW_CODE + DEV_CTX);
 	bzero(code, FW_CODE + DEV_CTX);
 	memcpy(code, data, size);
+	p1594_fw_code = code;
+	p1594_fw_backup = mfc_alloc(ROUND_UP((uint32_t)size, 4096));
+	if (p1594_fw_backup != NULL) {
+		memcpy(p1594_fw_backup, data, size);
+		p1594_fw_size = (uint32_t)size;
+	}
 	__builtin_arm_dsb(15);
 	say("exynos_mfc: 3: mfc_fw.bin, %llu bytes, at %#x\n", size, PA(code));
 	/* Reset: clear the firmware-register window, pulse MFC_RESET, then point RISC_BASE_ADDRESS at the image. */
@@ -1266,11 +1280,13 @@ bool hakios_p127545_mfc_qualified(void){
     bool ok=hakios_p545_mfc_restored() && p545_mfc_ready && p545_mfc_qualified && !__atomic_load_n(&p545_mfc_revoke,__ATOMIC_ACQUIRE) && !p545_mfc_fault && !dead && mfc_close_clean;
     lck_mtx_unlock(mfc_lock);return ok;
 }
+static bool p1594_mfc_wake_locked(void);
 unsigned hakios_p12713_mfc_probe(void){
     if(!mfc_lock || !lck_mtx_try_lock(mfc_lock))return 0;
     bool ok=false;
     uint64_t attempts=p545_mfc_attempts;
     if(dead || p545_mfc_fault || !hakios_p545_mfc_restored()){lck_mtx_unlock(mfc_lock);return 2;}
+    if(__atomic_load_n(&p1594_mfc_pd_off,__ATOMIC_ACQUIRE) && !p1594_mfc_wake_locked()){lck_mtx_unlock(mfc_lock);return 2;}
     p545_mfc_qualified=false;
     __atomic_store_n(&p545_mfc_revoke,0,__ATOMIC_RELEASE);
     if(p545_mfc_apply_locked()){
@@ -1294,6 +1310,7 @@ unsigned hakios_p12713_mfc_probe(void){
 bool hakios_p127545_mfc_probe(void){return hakios_p12713_mfc_probe()==1;}
 bool hakios_p127545_mfc_begin(uint64_t until){
     if(!mfc_lock || !lck_mtx_try_lock(mfc_lock))return false;
+    if(__atomic_load_n(&p1594_mfc_pd_off,__ATOMIC_ACQUIRE) && !p1594_mfc_wake_locked()){lck_mtx_unlock(mfc_lock);return false;}
     uint32_t saved=p545_mfc_saved,dbg=p545_mfc_dbg1;
     bool ok=p545_mfc_qualified && !__atomic_load_n(&p545_mfc_revoke,__ATOMIC_ACQUIRE) && p545_mfc_apply_locked();
     if(ok && (p545_mfc_saved!=saved || p545_mfc_dbg1!=dbg)){
@@ -1348,17 +1365,121 @@ static int p1573_mfc_stats(__unused struct sysctl_oid *o,__unused void *a,__unus
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1573_mfc_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1573_mfc_stats,"A","P1573 MFC hardware activity");
 
 
+extern void hakios_p1594_bus_wake_sync(void);
+extern unsigned hakios_p1568_requested(void);
+
+static bool
+p1594_mfc_wake_locked(void)
+{
+	uint32_t ans;
+
+	if (!__atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE))
+		return true;
+	if (!pmu || !cmu_top || !cmu_mfc || !regs || !mmu0 || !mmu1 ||
+	    !p1594_fw_code || !p1594_fw_backup || !p1594_fw_size ||
+	    (rd(pmu, PMU_STATUS) & PD_ON) != PD_ON) {
+		dead = 1;
+		return false;
+	}
+	wr(cmu_top, TOP_GATE, rd(cmu_top, TOP_GATE) | GATE_MANUAL | GATE_ON);
+	wr(cmu_mfc, MFC_BUS_USER, rd(cmu_mfc, MFC_BUS_USER) | (1u << 4));
+	if (!wait_bits(cmu_mfc, MFC_BUS_USER, 1u << 7, 0, 1000)) {
+		dead = 1;
+		return false;
+	}
+	for (uint32_t q = MFC_QCH_FIRST; q <= MFC_QCH_LAST; q += 4)
+		wr(cmu_mfc, q, rd(cmu_mfc, q) | QCH_REQ);
+	IODelay(100);
+	if ((rd(mmu0, MMU_CTRL) | rd(mmu1, MMU_CTRL)) & 5u) {
+		wr(mmu0, MMU_CTRL, 0);
+		wr(mmu1, MMU_CTRL, 0);
+	}
+	bzero(p1594_fw_code, FW_CODE + DEV_CTX);
+	memcpy(p1594_fw_code, p1594_fw_backup, p1594_fw_size);
+	__builtin_arm_dsb(15);
+	irq_answer = 0;
+	__atomic_store_n(&p1594_mfc_pd_off, false, __ATOMIC_RELEASE);
+	if (irq_on)
+		gic_v3_spi_unmask(MFC_INTID);
+	W(RISC2HOST_CMD, 0);
+	W(HOST2RISC_CMD, 0);
+	W(FW_VERSION, 0);
+	for (uint32_t i = 0; i < 1024; i++)
+		W(0xF000 + 4 * i, 0);
+	W(MFC_RESET, 0x1FFF);
+	W(MFC_RESET, 0);
+	W(RISC_BASE_ADDRESS, PA(p1594_fw_code));
+	W(RISC2HOST_CMD, 0);
+	W(RISC2HOST_INT, 0);
+	W(RISC_ON, 1);
+	W(MFC_OFF, 0);
+	ans = wait_answer(2000);
+	if (ans != R2H_FW_STATUS) {
+		dead = 1;
+		return false;
+	}
+	W(CONTEXT_MEM_ADDR, PA(p1594_fw_code) + FW_CODE);
+	W(CONTEXT_MEM_SIZE, DEV_CTX);
+	if (expect(H2R_SYS_INIT, R2H_SYS_INIT, "SYS_INIT") != 0) {
+		dead = 1;
+		return false;
+	}
+	__atomic_fetch_add(&p1594_mfc_wakes, 1u, __ATOMIC_RELAXED);
+	return true;
+}
+
+static void
+p1594_mfc_sleep_locked(void)
+{
+	if (!hakios_p1568_requested() || dead || !fw_up || !mfc_crc_ok ||
+	    mfc_opens != 0 || I.open || p545_mfc_active ||
+	    __atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE) ||
+	    !pmu || !cmu_top || !cmu_mfc || !regs || !p1594_fw_code ||
+	    !p1594_fw_backup || !p1594_fw_size)
+		return;
+	if (irq_on)
+		gic_v3_spi_mask(MFC_INTID);
+	__atomic_store_n(&p1594_mfc_pd_off, true, __ATOMIC_RELEASE);
+	W(MFC_OFF, 1);
+	W(RISC_ON, 0);
+	IODelay(50);
+	for (uint32_t q = MFC_QCH_FIRST; q <= MFC_QCH_LAST; q += 4)
+		wr(cmu_mfc, q, (rd(cmu_mfc, q) & ~QCH_REQ) | P545_MFC_AUTO);
+	wr(cmu_mfc, MFC_BUS_USER, rd(cmu_mfc, MFC_BUS_USER) & ~(1u << 4));
+	(void)wait_bits(cmu_mfc, MFC_BUS_USER, 1u << 7, 0, 1000);
+	wr(cmu_top, TOP_GATE, rd(cmu_top, TOP_GATE) & ~GATE_MANUAL);
+	__atomic_fetch_add(&p1594_mfc_gates, 1u, __ATOMIC_RELAXED);
+}
+
+bool hakios_p1594_mfc_is_idle(void);
+bool hakios_p1594_mfc_is_idle(void)
+{
+	return __atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE) ||
+	    (fw_up != 0 && mfc_opens == 0 && !p545_mfc_active);
+}
+
+void hakios_p1594_mfc_stats_get(unsigned *pd_off, unsigned *gates, unsigned *wakes);
+void hakios_p1594_mfc_stats_get(unsigned *pd_off, unsigned *gates, unsigned *wakes)
+{
+	if (pd_off) *pd_off = (unsigned)__atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE);
+	if (gates) *gates = __atomic_load_n(&p1594_mfc_gates, __ATOMIC_RELAXED);
+	if (wakes) *wakes = __atomic_load_n(&p1594_mfc_wakes, __ATOMIC_RELAXED);
+}
+
 static int
 mfc_open(dev_t dev __unused, int flags __unused, int type __unused, proc_t p __unused)
 {
 	int error = 0;
 
+	hakios_p1594_bus_wake_sync();
 	lck_mtx_lock(mfc_lock);
 	if(p545_mfc_active)(void)p545_mfc_restore_locked(true);
 	if (dead || !fw_up) {
 		error = EIO;
 	} else if (mfc_opens != 0) {
 		error = EBUSY;                  /* one client at a time; VideoToolbox's next session stays in software */
+	} else if (!p1594_mfc_wake_locked()) {
+		error = EIO;
 	} else {
 		mfc_opens = 1;P54_MFC_SET(32u);
 	}
@@ -1371,13 +1492,14 @@ mfc_close(dev_t dev __unused, int flags __unused, int type __unused, proc_t p __
 {
 	lck_mtx_lock(mfc_lock);
 	if(p545_mfc_active)(void)p545_mfc_restore_locked(true);
-	if (!dead) {
+	if (!dead && !__atomic_load_n(&p1594_mfc_pd_off, __ATOMIC_ACQUIRE)) {
 		inst_close();
 	}
 	mfc_opens = 0;P54_MFC_CLEAR(32u);
 	if (irq_on) {
 		say("exynos_mfc: interrupts so far: %llu, answers they missed %llu\n", irq_count, irq_missed);
 	}
+	p1594_mfc_sleep_locked();
 	lck_mtx_unlock(mfc_lock);
 	return 0;
 }
@@ -1409,9 +1531,10 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 {
 	int error = 0;
 
+	hakios_p1594_bus_wake_sync();
 	lck_mtx_lock(mfc_lock);
 	if(p545_mfc_active)(void)p545_mfc_restore_locked(true);
-	if (dead || !fw_up) {
+	if (dead || !fw_up || !p1594_mfc_wake_locked()) {
 		lck_mtx_unlock(mfc_lock);
 		return EIO;
 	}
@@ -1585,6 +1708,9 @@ mfc_thread(void *arg __unused, wait_result_t w __unused)
 				lck_mtx_unlock(mfc_lock);
 			}
 			say("exynos_mfc: 5: /dev/hakios-mfc\n");
+			lck_mtx_lock(mfc_lock);
+			p1594_mfc_sleep_locked();
+			lck_mtx_unlock(mfc_lock);
 		}
 	}
 out:

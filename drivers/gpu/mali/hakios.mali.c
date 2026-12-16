@@ -1510,11 +1510,14 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
  * GPU is left as it came, and the next caller tries again. This is the work alone: g3d_ensure_on() checks the flags, and
  * kern.hakios.g3d_sleep=0 uses it to bring the domain back when no job may come to do it.
  */
+extern void hakios_p1594_bus_wake_sync(void);
 static bool
 g3d_power_on(void)
 {
 	const char *which = NULL;
-	uint64_t now, began = mach_absolute_time();
+	uint64_t now, began;
+	hakios_p1594_bus_wake_sync();
+	began = mach_absolute_time();
 
 	__atomic_store_n(&p1272_live,0,__ATOMIC_RELEASE);
     g3d_lab_gpu_safe=false;
@@ -4839,4 +4842,12 @@ hakios_mali_init(void)
 	if (kernel_thread_start(mali_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
+}
+
+bool hakios_p1594_gpu_is_off(void);
+bool hakios_p1594_gpu_is_off(void)
+{
+	return (g3d_sleep != 0 || g3d_lab_gate == 1) &&
+	    !__atomic_load_n(&g3d_awake, __ATOMIC_ACQUIRE) &&
+	    g3d_lab_fault == 0;
 }

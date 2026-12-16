@@ -1286,3 +1286,46 @@ hakios_exynos_dvfs_start(void)
 		}
 	}
 }
+
+bool hakios_p1594_acpm_clean(void);
+bool hakios_p1594_acpm_clean(void)
+{
+	bool ok;
+	lck_mtx_lock(&acpm_lock);
+	ok = acpm_ready && channels[HAKIOS_ACPM_CH_DVFS].usable &&
+	    !p545_dvfs_uncertain && p149_dvfs_timeouts == 0 &&
+	    bus_max == 0 && !p545_disp_closed();
+	lck_mtx_unlock(&acpm_lock);
+	return ok;
+}
+
+bool hakios_p1594_cmu_live_khz(uint32_t *int_khz, uint32_t *disp_khz, uint32_t *fsys0_khz);
+bool hakios_p1594_cmu_live_khz(uint32_t *int_khz, uint32_t *disp_khz, uint32_t *fsys0_khz)
+{
+	static vm_offset_t p94_top, p94_mif;
+	uint32_t r[P545_NREG], r2[P545_NREG];
+	struct p545_cmu_rates rates = { 0 };
+	bool ok = false;
+
+	if (!HAKIOS_SOC_HAS(APM_MBOX_PA))
+		return false;
+	lck_mtx_lock(&acpm_lock);
+	if (!p94_top) p94_top = ml_io_map(EXYNOS_CMU_TOP_PA, 0x4000);
+	if (!p94_mif) p94_mif = ml_io_map(CMU_MIF_PA, 0x2000);
+	if (p94_top && p94_mif) {
+		for (unsigned i = 0; i < P545_NREG; i++)
+			r[i] = rd(i >= P545_MIF_PLL ? p94_mif : p94_top, p545_offsets[i]);
+		__builtin_arm_dsb(15);
+		for (unsigned i = 0; i < P545_NREG; i++)
+			r2[i] = rd(i >= P545_MIF_PLL ? p94_mif : p94_top, p545_offsets[i]);
+		if (memcmp(r, r2, sizeof(r)) == 0) {
+			rates = p545_decode(r);
+			ok = rates.busc != 0 && rates.fsys0 != 0;
+		}
+	}
+	lck_mtx_unlock(&acpm_lock);
+	if (int_khz) *int_khz = ok ? rates.busc : 0u;
+	if (disp_khz) *disp_khz = ok ? rates.disp : 0u;
+	if (fsys0_khz) *fsys0_khz = ok ? rates.fsys0 : 0u;
+	return ok;
+}

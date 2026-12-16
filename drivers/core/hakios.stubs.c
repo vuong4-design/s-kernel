@@ -133,6 +133,8 @@ bool hakios_p123_input_quiet(uint64_t now);
 bool hakios_p123_input_quiet(__unused uint64_t now) { return false; }
 bool hakios_p12713_anim_ready(uint64_t now);
 bool hakios_p12713_anim_ready(__unused uint64_t now){return false;}
+void hakios_p1594_bus_wake_sync(void);
+void hakios_p1594_bus_wake_sync(void){}
 #endif
 
 #ifndef HAKIOS_EXYNOS_TMU
