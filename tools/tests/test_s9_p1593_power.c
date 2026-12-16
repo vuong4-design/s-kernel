@@ -3,7 +3,6 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "../../drivers/power/exynos/hakios.p1592_thermal.h"
 #include "../../drivers/power/exynos/hakios.p1593_power.h"
 
 int main(void) {

@@ -288,6 +288,8 @@ static uint32_t p12_cpu_mode, p12_frame_streak;
 static uint64_t p12_late_until;
 static uint64_t p12_eligible_windows, p12_scaled_windows, p12_touch_bypass,
     p12_late_bypass, p12_static_bypass;
+static bool p1593_on;
+static uint64_t p1593_active_last, p1593_static_frames_ignored, p1593_bg_storm_clamps;
 
 static uint32_t touch_count, frame_count;       /* this second's, for the summary */
 static uint32_t boost_raises;                   /* this second's: times a boost raised a cluster's rate */
@@ -452,6 +454,7 @@ SYSCTL_PROC(_kern_hakios,OID_AUTO,p9_wake_guard,
 #include "hakios.p4_cpu_lab.h" /* P4: scheduler-idle and frame cadence, read-only */
 #include "hakios.p6_lab.h" /* P6: integrated opt-in wake-proxy and policy shadow */
 #include "hakios.p7_cpu_lab.h" /* P7: ring-buffered base CPU idle/wake audit */
+static bool interactive(uint64_t now);
 static uint32_t ceiling_now(struct cluster *c); /* P8 uses the real post-thermal ceiling */
 #include "hakios.p8_unified_lab.h" /* P8: 512-row, 10-group passive timeline */
 #include "hakios.p610_gov_diag.h" /* P6.10 pure passive state classifier */
@@ -903,8 +906,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     policy_sysctl, "I", "the governor's policy: 1 as first, 3 scion, 2 scion without parking, 4 that with frame pacing (gov_policy=)");
 
 static uint64_t idle_before[MAX_CPUS];
-static bool p1566_on,p1568_on,p1593_on,p1566_prev_valid[MAX_CPUS];
-static uint64_t p1593_active_last,p1593_static_frames_ignored,p1593_bg_storm_clamps;
+static bool p1566_on,p1568_on,p1566_prev_valid[MAX_CPUS];
 static unsigned p1571_core_masks_prev=~0u;
 static uint64_t p1571_gate4[2][4];
 static uint64_t p1568_begin[MAX_CPUS],p1568_end[MAX_CPUS];

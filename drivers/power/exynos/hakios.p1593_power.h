@@ -2,6 +2,7 @@
 #define HAKIOS_P1593_POWER_H
 #include <stdbool.h>
 #include <stdint.h>
+#include "hakios.p1592_thermal.h"
 /* P1593 / Rev15.2.73 Galaxy S9 idle hardware power gate and daemon storm clamp:
  * 1. Isolated-frame filter (<= 50 ms rule): isolated static redraws (clock/status
  *    ticks > 50 ms apart) never reset BIG M3 idle quiet time or unpark BIG M3.
