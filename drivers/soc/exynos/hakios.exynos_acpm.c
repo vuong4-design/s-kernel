@@ -1343,7 +1343,7 @@ int hakios_p1595_mif_init_fvp(void)
 {
 	struct p545_ect_snapshot ect;
 	struct p545_int_fv fv = { 0 }, again = { 0 };
-	static const uint32_t req_opps[4] = { 1794000u, 1539000u, 1352000u, 1014000u };
+	static const uint32_t req_opps[6] = { 1794000u, 1539000u, 1352000u, 1014000u, 845000u, 676000u };
 	uint32_t use_level = 0u;
 	int err = 0;
 
@@ -1376,7 +1376,7 @@ int hakios_p1595_mif_init_fvp(void)
 		err = EAGAIN;
 		goto fail_locked;
 	}
-	for (unsigned k = 0u; k < 4u; k++) {
+	for (unsigned k = 0u; k < 6u; k++) {
 		uint32_t min_int = 0u;
 		if (!p545_int_has(fv.mif, fv.nm, req_opps[k]) ||
 		    !p545_int_lookup(ect.mif, ect.mif_n, req_opps[k], &min_int) ||
@@ -1384,7 +1384,7 @@ int hakios_p1595_mif_init_fvp(void)
 			err = EINVAL;
 			goto fail_locked;
 		}
-		if (req_opps[k] == 1014000u && min_int > 178000u) {
+		if (req_opps[k] <= 1014000u && min_int > 178000u) {
 			err = ERANGE;
 			goto fail_locked;
 		}
@@ -1444,7 +1444,8 @@ int hakios_p1595_mif_set(uint32_t khz)
 	uint32_t cmd[4] = { 0u, khz, 0u, 0u };
 	int err;
 
-	if (khz != 1794000u && khz != 1539000u && khz != 1352000u && khz != 1014000u)
+	if (khz != 1794000u && khz != 1539000u && khz != 1352000u &&
+	    khz != 1014000u && khz != 845000u && khz != 676000u)
 		return EINVAL;
 	if (!__atomic_load_n(&p1595_mif_fvp_ready, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&p1595_mif_fvp_failed, __ATOMIC_ACQUIRE))
@@ -1485,7 +1486,7 @@ bool hakios_p1595_cmu_mif_live(uint32_t *mif_pll_khz, uint32_t *ddrphy2x_khz, ui
 		if (memcmp(r, r2, sizeof(r)) == 0) {
 			rates = p545_decode(r);
 			mux = r[P545_MIF_M] & 1u;
-			ok = rates.mif_pll != 0u;
+			ok = rates.mif_pll != 0u || rates.ddrphy2x != 0u;
 		}
 	}
 	lck_mtx_unlock(&acpm_lock);

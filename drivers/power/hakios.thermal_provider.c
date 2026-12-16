@@ -814,6 +814,8 @@ static int p1594_revision(__unused struct sysctl_oid *o,__unused void *a,__unuse
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1594_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1594_revision,"I","P1594 static-screen ACPM bus DVFS, MFC PD gate and storm containment");
 static int p1595_revision(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){if(req->newptr)return EPERM;int v=1595;return SYSCTL_OUT(req,&v,sizeof(v));}
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1595_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1595_revision,"I","P1595 non-interactive storm lock, MFC idle gate fix and conservative static-screen MIF DVFS");
+static int p1596_revision(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){if(req->newptr)return EPERM;int v=1596;return SYSCTL_OUT(req,&v,sizeof(v));}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1596_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1596_revision,"I","P1596 static-screen MIF 676 MHz DVFS, high residency, 598 MHz storm cap and MFC idle QCH gate");
 static int p1587_cap(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(req->newptr)return EPERM;
     unsigned en=__atomic_load_n(&p1570_window_enabled,__ATOMIC_ACQUIRE);

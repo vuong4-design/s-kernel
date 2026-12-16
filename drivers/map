@@ -109,6 +109,7 @@ power/exynos bsd/dev/hakios.p1592_thermal.h
 power/exynos bsd/dev/hakios.p1593_power.h
 power/exynos bsd/dev/hakios.p1594_bus.h
 power/exynos bsd/dev/hakios.p1595_mif.h
+power/exynos bsd/dev/hakios.p1596_mif676.h
 power/exynos bsd/dev/hakios.scion_gov.c
 power/exynos bsd/dev/hakios.exynos_tmu.c
 power/exynos bsd/dev/hakios.exynos_tmu.h

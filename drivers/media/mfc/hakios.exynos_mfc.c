@@ -250,6 +250,7 @@ static int fw_up;
 static uint32_t p1594_mfc_qch_saved, p1594_mfc_dbg_saved;
 static bool p1594_mfc_pd_off;
 static unsigned p1594_mfc_gates, p1594_mfc_wakes, p1595_mfc_skip_reason;
+static uint32_t p1596_mfc_dbg_last;
 static bool mfc_close_clean=true,mfc_crc_ok;
 static lck_mtx_t *mfc_lock;
 
@@ -1405,8 +1406,10 @@ p1594_mfc_sleep_locked(void)
 	}
 	q = rd(cmu_mfc, P545_MFC_QCH);
 	dbg = rd(cmu_mfc, P545_MFC_DBG);
+	__atomic_store_n(&p1596_mfc_dbg_last, dbg, __ATOMIC_RELAXED);
 	if ((q & 7u) != QCH_REQ) skip |= 16u;
-	if (dbg != 4u) skip |= 32u;
+	__builtin_arm_dsb(15);
+	if (rd(cmu_mfc, P545_MFC_QCH) != q || rd(cmu_mfc, P545_MFC_DBG) != dbg) skip |= 32u;
 	if (irq_answer || R(HOST2RISC_INT) || R(RISC2HOST_INT)) skip |= 64u;
 	if (skip != 0u) {
 		__atomic_store_n(&p1595_mfc_skip_reason, skip, __ATOMIC_RELAXED);
@@ -1446,6 +1449,12 @@ unsigned hakios_p1595_mfc_skip_get(void);
 unsigned hakios_p1595_mfc_skip_get(void)
 {
 	return __atomic_load_n(&p1595_mfc_skip_reason, __ATOMIC_RELAXED);
+}
+
+uint32_t hakios_p1596_mfc_dbg_get(void);
+uint32_t hakios_p1596_mfc_dbg_get(void)
+{
+	return __atomic_load_n(&p1596_mfc_dbg_last, __ATOMIC_RELAXED);
 }
 
 bool hakios_p1594_mfc_is_idle(void);
