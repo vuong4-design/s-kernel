@@ -1172,12 +1172,16 @@ p1594_bus_enter_locked(void)
 	}
 	if (e1 != 0 || e2 != 0 || e3 != 0 || e4 != 0 || e5 != 0 ||
 	    !hakios_p1594_acpm_clean()) {
+		say("p1594-bus: enter fault e=%d/%d/%d/%d/%d restoring\n", e1, e2, e3, e4, e5);
 		p1594_bus_st.fault = true;
 		p1594_bus_restore_locked();
 		return;
 	}
 	p1594_bus_st.scaled = true;
 	p1594_bus_st.enters++;
+	if (p1594_bus_st.enters == 1u)
+		say("p1594-bus: entered static-screen DVFS int=%u disp=%u fsys0=%u\n",
+		    p1594_bus_st.int_khz, p1594_bus_st.disp_khz, p1594_bus_st.fsys0_khz);
 	__atomic_store_n(&p1594_bus_enter_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	__atomic_store_n(&p1594_bus_scaled, 1u, __ATOMIC_RELEASE);
 	p1594_bus_publish_locked();

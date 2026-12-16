@@ -52,6 +52,9 @@ assert(dpu.includes('hakios_p1594_dpu_psr_idle_ms'));
 assert(mali.includes('hakios_p1594_bus_wake_sync();') && mali.includes('hakios_p1594_gpu_is_off'));
 assert(mfc.includes('p1594_mfc_sleep_locked') && mfc.includes('p1594_mfc_wake_locked') && mfc.includes('hakios_p1594_mfc_stats_get'));
 assert(!mfc.includes('if (!p545_mfc_ready)'), 'P1594 MFC idle gate must not be blocked by p545_mfc_ready on c68=1 boots');
+const mfcSleep = mfc.slice(mfc.indexOf('p1594_mfc_sleep_locked(void)'), mfc.indexOf('hakios_p1594_mfc_is_idle'));
+assert(mfcSleep.includes('P545_MFC_QCH') && !mfcSleep.includes('MFC_BUS_USER') && !mfcSleep.includes('TOP_GATE') && !mfcSleep.includes('MFC_QCH_FIRST'),
+  'P1594 MFC idle gate must only mutate qualified P545_MFC_QCH (0x302C) leaf');
 assert(inp.includes('p1594_chg_nearfull_warm') && inp.includes('p1594_chg_rearm_eligible'));
 assert(doc.includes('P1594') && doc.includes('178000') && doc.includes('p1594_bus_stats'));
 
