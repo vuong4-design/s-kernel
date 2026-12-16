@@ -1,6 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
-#include "hakios.p1596_mif676.h"
+#include "../../drivers/power/exynos/hakios.p1596_mif676.h"
 
 int main(void) {
     assert(p1596_mif_opp_allowed(1794000u));
