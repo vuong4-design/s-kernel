@@ -1215,8 +1215,11 @@ p1594_bus_restore_locked(void)
 	p1594_bus_st.fsys0_khz = P1594_FSYS0_AWAKE_KHZ;
 	p1594_bus_st.int_khz = P1594_INT_AWAKE_KHZ;
 	p1594_bus_st.disp_khz = P1594_DISP_AWAKE_KHZ;
-	if (e_fsys != 0 || e_int != 0 || e_disp != 0 || p1595_mif_st.fault) {
+	/* Keep P1596 bus-fault policy identical. MIF failure is evidence,
+	 * not an extra reason to change the original bus fault latch. */
+	if (e_fsys != 0 || e_int != 0 || e_disp != 0)
 		p1594_bus_st.fault = true;
+	if (e_fsys != 0 || e_int != 0 || e_disp != 0 || p1595_mif_st.fault) {
 		__atomic_fetch_add(&p96d_restore_failed,1u,__ATOMIC_RELAXED);
 		p96d_record(P96D_E_RESTORE_FAIL,0,0,0,(uint32_t)e_fsys,(uint32_t)e_int,e_disp,(unsigned)p1595_mif_st.fault,0);
 	} else {

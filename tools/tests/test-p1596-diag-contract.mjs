@@ -17,6 +17,8 @@ for(const file of ['drivers/power/exynos/hakios.p1596_mif676.h','drivers/power/e
 const oldCPU=execFileSync('git',['show',base+':drivers/power/exynos/hakios.exynos_cpufreq.c'],{cwd:root,encoding:'utf8'});
 const calls=s=>[...s.matchAll(/(?:hakios_acpm_dvfs_set|hakios_p1595_mif_set)\(\s*([^);]+)\)/g)].map(m=>m[0]);
 assert.deepEqual(calls(cpu),calls(oldCPU),'ACPM/MIF write-call sequence changed');
+assert(cpu.includes('if (e_fsys != 0 || e_int != 0 || e_disp != 0)\n\t\tp1594_bus_st.fault = true;'),
+ 'DIAG must not extend P1596 Bus fault policy to MIF evidence');
 for(const n of ['p1596_trace_info','p1596_trace_page0','p1596_trace_page170','p1596_clock_page15','p1596_trace_block0','p1596_trace_block1'])
  assert(impl.includes(n.split(/\d+$/)[0]) || impl.includes(n),'missing sysctl family '+n);
 assert.equal((impl.match(/P96D_TRACE_PAGE\(\d+\);/g)||[]).length,171);
