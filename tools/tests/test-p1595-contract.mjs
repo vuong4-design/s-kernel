@@ -52,7 +52,7 @@ assert(cpu.includes('em = hakios_p1595_mif_set(next);'), 'p1595_mif_restore_lock
 /* Verify ECT MINLOCK ordering in enter: MIF steps down BEFORE INT drops to 178 MHz */
 const entIdx = cpu.indexOf('p1594_bus_enter_locked(void)');
 assert(entIdx > 0);
-const entBody = cpu.slice(entIdx, entIdx + 3200);
+const entBody = cpu.slice(entIdx, entIdx + 8500);
 const mifEnterPos = entBody.indexOf('hakios_p1595_mif_set(');
 const intEnterPos = entBody.indexOf('hakios_acpm_dvfs_set(1u, P1594_INT_MID_KHZ)');
 assert(mifEnterPos > 0 && intEnterPos > 0 && mifEnterPos < intEnterPos, 'MIF must step down before INT drops');
@@ -60,7 +60,8 @@ assert(mifEnterPos > 0 && intEnterPos > 0 && mifEnterPos < intEnterPos, 'MIF mus
 /* Verify UFS DMA synchronously wakes bus before issuing commands */
 const ufsIdx = cpu.indexOf('hakios_p1533_ufs_ref(bool enter,unsigned op,unsigned part,uint64_t bytes,unsigned token,int error){');
 assert(ufsIdx > 0);
-assert(cpu.slice(ufsIdx, ufsIdx + 320).includes('hakios_p1594_bus_wake_sync();'), 'UFS enter must wake bus');
+const ufsBody = cpu.slice(ufsIdx, ufsIdx + 700);
+assert(ufsBody.includes('hakios_p1594_bus_wake_sync();') || ufsBody.includes('hakios_p1594_bus_wake_reason_sync(P96D_SRC_UFS);'), 'UFS enter must wake bus');
 
 /* Verify MFC idle gate keeps P127545 single-leaf P545_MFC_QCH only and exports skip reason */
 assert(mfc.includes('hakios_p1595_mfc_try_idle') && mfc.includes('hakios_p1595_mfc_skip_get'));

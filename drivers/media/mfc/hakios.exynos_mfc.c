@@ -1359,7 +1359,7 @@ static int p1573_mfc_stats(__unused struct sysctl_oid *o,__unused void *a,__unus
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1573_mfc_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1573_mfc_stats,"A","P1573 MFC hardware activity");
 
 
-extern void hakios_p1594_bus_wake_sync(void);
+extern void hakios_p1594_bus_wake_reason_sync(unsigned source);
 extern unsigned hakios_p1568_requested(void);
 
 static bool
@@ -1477,7 +1477,7 @@ mfc_open(dev_t dev __unused, int flags __unused, int type __unused, proc_t p __u
 {
 	int error = 0;
 
-	hakios_p1594_bus_wake_sync();
+	hakios_p1594_bus_wake_reason_sync(64u); /* MFC open or ioctl: see caller */
 	lck_mtx_lock(mfc_lock);
 	if(p545_mfc_active)(void)p545_mfc_restore_locked(true);
 	if (dead || !fw_up) {
@@ -1537,7 +1537,7 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 {
 	int error = 0;
 
-	hakios_p1594_bus_wake_sync();
+	hakios_p1594_bus_wake_reason_sync(128u); /* P96D_SRC_MFC_IOCTL */
 	lck_mtx_lock(mfc_lock);
 	if(p545_mfc_active)(void)p545_mfc_restore_locked(true);
 	if (dead || !fw_up || !p1594_mfc_wake_locked()) {

@@ -45,11 +45,13 @@ assert(acpm.includes('hakios_p1594_acpm_clean') && acpm.includes('hakios_p1594_c
 const wakeIdx = dpu.indexOf('psr_wake(void)');
 assert(wakeIdx > 0);
 const wakeBody = dpu.slice(wakeIdx, wakeIdx + 220);
-assert(wakeBody.indexOf('hakios_p1594_bus_wake_sync();') > 0);
-assert(wakeBody.indexOf('hakios_p1594_bus_wake_sync();') < wakeBody.indexOf('lck_spin_lock(&psr_lock);'));
+const wakePos = wakeBody.indexOf('hakios_p1594_bus_wake_sync();') >= 0
+  ? wakeBody.indexOf('hakios_p1594_bus_wake_sync();')
+  : wakeBody.indexOf('hakios_p1594_bus_wake_reason_sync(16u);');
+assert(wakePos > 0 && wakePos < wakeBody.indexOf('lck_spin_lock(&psr_lock);'));
 assert(dpu.includes('hakios_p1594_dpu_psr_idle_ms'));
 
-assert(mali.includes('hakios_p1594_bus_wake_sync();') && mali.includes('hakios_p1594_gpu_is_off'));
+assert((mali.includes('hakios_p1594_bus_wake_sync();') || mali.includes('hakios_p1594_bus_wake_reason_sync(32u);')) && mali.includes('hakios_p1594_gpu_is_off'));
 assert(mfc.includes('p1594_mfc_sleep_locked') && mfc.includes('p1594_mfc_wake_locked') && mfc.includes('hakios_p1594_mfc_stats_get'));
 assert(!mfc.includes('if (!p545_mfc_ready)'), 'P1594 MFC idle gate must not be blocked by p545_mfc_ready on c68=1 boots');
 const mfcSleep = mfc.slice(mfc.indexOf('p1594_mfc_sleep_locked(void)'), mfc.indexOf('hakios_p1594_mfc_is_idle'));

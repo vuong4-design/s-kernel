@@ -1212,11 +1212,11 @@ bool hakios_p1278_dpu_capture(struct p1278_dpu_state *s){
     bool ok=mode==2 && rd(decon,0x230)==s->path && rd(decon,WIN_START(win))==s->start && rd(decon,WIN_END(win))==s->end;
     lck_spin_unlock(&psr_lock);if(own)lck_mtx_unlock(&p1278_transition_lock);return ok;
 }
-extern void hakios_p1594_bus_wake_sync(void);
+extern void hakios_p1594_bus_wake_reason_sync(unsigned source);
 static void
 psr_wake(void)
 {
-    hakios_p1594_bus_wake_sync();
+    hakios_p1594_bus_wake_reason_sync(16u); /* P96D_SRC_DECON */
     lck_spin_lock(&psr_lock);
     psr_last_frame=mach_absolute_time();
     (void)psr_release_locked();

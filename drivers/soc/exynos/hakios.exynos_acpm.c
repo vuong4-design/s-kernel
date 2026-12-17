@@ -60,6 +60,7 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include "hakios.p127545_cmu.h"
+#include "hakios.p1596_diag.h"
 
 #define MBOX_PA         EXYNOS_APM_MBOX_PA
 #define MBOX_INTGR0     0x08
@@ -1463,6 +1464,52 @@ int hakios_p1595_mif_set(uint32_t khz)
 	return err;
 }
 
+/* Diagnostic snapshot only. Caller is governor on a settled tick, never
+ * inserted into the ACPM DVFS ladder or called from interrupt context.
+ * Preserve both MIF reads even when the existing decoder returns zero. */
+bool hakios_p1596_diag_clock_read(struct p96d_clock *dst)
+{
+ static vm_offset_t diag_top, diag_mif;
+ uint32_t first[P545_NREG], second[P545_NREG];
+ struct p545_cmu_rates rates = { 0 };
+ if (!dst || !HAKIOS_SOC_HAS(APM_MBOX_PA)) return false;
+ memset(dst, 0, sizeof(*dst));
+ lck_mtx_lock(&acpm_lock);
+ if (!diag_top) diag_top=ml_io_map(EXYNOS_CMU_TOP_PA, 0x4000);
+ if (!diag_mif) diag_mif=ml_io_map(CMU_MIF_PA, 0x2000);
+ if (!diag_top || !diag_mif) {
+  lck_mtx_unlock(&acpm_lock);
+  dst->quality = P96D_CLOCK_MAP_FAIL;
+  return false;
+ }
+ for(unsigned i=0;i<P545_NREG;i++)
+  first[i]=rd(i>=P545_MIF_PLL?diag_mif:diag_top,p545_offsets[i]);
+ __builtin_arm_dsb(15);
+ for(unsigned i=0;i<P545_NREG;i++)
+  second[i]=rd(i>=P545_MIF_PLL?diag_mif:diag_top,p545_offsets[i]);
+ lck_mtx_unlock(&acpm_lock);
+ dst->pll_a=first[P545_MIF_PLL];
+ dst->pll_b=second[P545_MIF_PLL];
+ dst->mux_a=first[P545_MIF_M];
+ dst->mux_b=second[P545_MIF_M];
+ if (dst->pll_a != dst->pll_b || dst->mux_a != dst->mux_b)
+  dst->quality |= P96D_CLOCK_MIF_UNSTABLE;
+ if (memcmp(first, second, sizeof(first)) != 0)
+  dst->quality |= P96D_CLOCK_TOP_UNSTABLE;
+ if (!p545_pll(dst->pll_b)) dst->quality |= P96D_CLOCK_PLL_INVALID;
+ if (dst->mux_b & P545_BUSY) dst->quality |= P96D_CLOCK_MUX_BUSY;
+ if (dst->mux_b & 1u) dst->quality |= P96D_CLOCK_ALT_PARENT;
+ /* A different TOP register may change while the MIF pair is stable.
+  * Report TOP_UNSTABLE independently; do not make MIF evidence vanish. */
+ if (!(dst->quality & (P96D_CLOCK_MIF_UNSTABLE | P96D_CLOCK_PLL_INVALID |
+                       P96D_CLOCK_MUX_BUSY | P96D_CLOCK_ALT_PARENT))) {
+  rates=p545_decode(second);
+  dst->pll_khz=rates.mif_pll;
+  dst->ddrphy2x_khz=rates.ddrphy2x;
+  dst->quality |= P96D_CLOCK_DECODED;
+ }
+ return true;
+}
 bool hakios_p1595_cmu_mif_live(uint32_t *mif_pll_khz, uint32_t *ddrphy2x_khz, uint32_t *mif_mux);
 bool hakios_p1595_cmu_mif_live(uint32_t *mif_pll_khz, uint32_t *ddrphy2x_khz, uint32_t *mif_mux)
 {

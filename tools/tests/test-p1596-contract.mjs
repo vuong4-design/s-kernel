@@ -46,9 +46,9 @@ assert(acpm.includes('rates.mif_pll != 0u || rates.ddrphy2x != 0u'));
 /* Verify UFS wake gate uses 256 KiB threshold and counts quiet skips */
 const ufsIdx = cpu.indexOf('hakios_p1533_ufs_ref(bool enter,unsigned op,unsigned part,uint64_t bytes,unsigned token,int error){');
 assert(ufsIdx > 0);
-const ufsBody = cpu.slice(ufsIdx, ufsIdx + 420);
+const ufsBody = cpu.slice(ufsIdx, ufsIdx + 700);
 assert(ufsBody.includes('p1596_ufs_should_wake_bus(bytes)'));
-assert(ufsBody.includes('hakios_p1594_bus_wake_sync();'));
+assert(ufsBody.includes('hakios_p1594_bus_wake_sync();') || ufsBody.includes('hakios_p1594_bus_wake_reason_sync(P96D_SRC_UFS);'));
 assert(ufsBody.includes('p1596_ufs_quiet_skips'));
 
 /* Verify MFC idle gate uses P127545 2-read stability instead of dbg != 4u and exports mfc_dbg */

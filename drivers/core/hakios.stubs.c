@@ -135,6 +135,8 @@ bool hakios_p12713_anim_ready(uint64_t now);
 bool hakios_p12713_anim_ready(__unused uint64_t now){return false;}
 void hakios_p1594_bus_wake_sync(void);
 void hakios_p1594_bus_wake_sync(void){}
+void hakios_p1594_bus_wake_reason_sync(unsigned source);
+void hakios_p1594_bus_wake_reason_sync(__unused unsigned source){}
 #endif
 
 #ifndef HAKIOS_EXYNOS_TMU
