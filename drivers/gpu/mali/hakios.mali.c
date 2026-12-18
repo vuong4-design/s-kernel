@@ -73,6 +73,7 @@
 #include "hakios.p12714_policy.h"
 #include "hakios.p1546_policy.h"
 #include "hakios.p1547_policy.h"
+#include "hakios.p1596_gpu_shadow.h"
 #include "hakios.p122_diag.h" /* pure read-only latency histogram and mode guards */
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -258,6 +259,8 @@ static uint64_t p1539_gpu_start,p1539_gpu_end,p1539_gpu_off_ns0,p1539_gpu_off_ns
  * grace publication is a hint until it is rechecked under that lock. */
 static unsigned p1542_gpu_adaptive,p1542_gpu_hint,p1542_gpu_grace=10000,p1542_gpu_long_streak,p1542_gpu_present_last;
 /* Boot-global ticket namespace (24 slots) for the bounded auto lifecycle. */
+static unsigned p1596_gpu_shadow_profile, p1596_gpu_shadow_rows, p1596_gpu_shadow_ticket;
+static uint64_t p1596_gpu_shadow_first_job;
 static unsigned p1547_gpu_ticket_base;
 static unsigned p1547_present_ticket(unsigned local){return local?p1547_gpu_ticket_base+local:0;}
 static unsigned p1542_grace_next(unsigned *streak,uint64_t off_ns,uint64_t wake_ns){
@@ -2699,6 +2702,10 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs,u
         unsigned next=p1542_grace_next(&p1542_gpu_long_streak,off_ns,wake_ns);
         __atomic_store_n(&p1542_gpu_grace,next,__ATOMIC_RELEASE);
         hakios_p1542_present_arm(p1547_present_ticket(p1539_gpu_jobs));
+        if (p1596_gpu_shadow_profile) {
+            p1596_gpu_shadow_first_job = job_end;
+            p1596_gpu_shadow_ticket = p1547_present_ticket(p1539_gpu_jobs);
+        }
         /* No log or wait under mali_lock: capture fields and emit below. */
     }
 	__atomic_store_n(&g3d_last_busy, mach_absolute_time(), __ATOMIC_RELAXED);
@@ -3773,6 +3780,9 @@ g3d_idle_gate(void)
 	uint32_t gate_mode, ms, state;
 	enum s9_g3d_lab_reason reason;
 	bool queued;
+    unsigned shadow_ticket=0;
+    uint64_t shadow_quiet=0, shadow_wake=0, shadow_first=0, shadow_at=0;
+    struct p1596_gpu_shadow_result shadow={0};
 
 	if ((!g3d_sleep && g3d_lab_gate != 1) || !gov_on || !g3d_awake || g3d_lab_fault){
 		__atomic_fetch_add(&p148_gpu_block[0],1,__ATOMIC_RELAXED);return;
@@ -3875,6 +3885,19 @@ g3d_idle_gate(void)
 		g3d_lab_gpu_safe = false; /* no Mali MMIO until complete power-on */
 		g3d_off_at = mach_absolute_time();
 		g3d_lab_off_count++;
+        /* Retrospective only. Both horizons keep the actual post-wake floor. */
+        if (p1596_gpu_shadow_profile && gate_mode==3 && p1537_gpu_active &&
+            p1542_gpu_adaptive && p1539_gpu_lease && p1596_gpu_shadow_rows<P1596_GPU_SHADOW_CAP &&
+            p1596_gpu_shadow_ticket && p1596_gpu_shadow_ticket==p1547_present_ticket(p1539_gpu_jobs)) {
+            shadow_ticket=p1596_gpu_shadow_ticket;
+            p1596_gpu_shadow_ticket=0;
+            p1596_gpu_shadow_rows++;
+            shadow_at=g3d_off_at;
+            shadow_quiet=job_age<frame_age?job_age:frame_age;
+            shadow_wake=g3d_lab_age_ms(now,g3d_lab_last_wake_at);
+            shadow_first=g3d_lab_age_ms(now,p1596_gpu_shadow_first_job);
+            shadow=p1596_gpu_shadow_eval(shadow_first,shadow_quiet,shadow_wake,ms,ms);
+        }
 		say("g3d-lab: G3D domain OFF; next GPU job must restore SMC/PLL/MMU first\n");
 	} else if (state == G3D_ON) {
 		g3d_awake = true;
@@ -3916,6 +3939,13 @@ g3d_idle_gate(void)
 		say("g3d-lab: G3D PMU partial state %#x: GPU MMIO forbidden until recovery\n", state);
 	}
 	p1582_hold_end(P1582_GATE,hold82);lck_mtx_unlock(&mali_job_lock);
+    if (shadow_ticket)
+        say("p1596-gpu-shadow: version=1 ticket=%u phase=off at=%llu shadow_ms=%u grace_ms=%u cooldown_ms=%u quiet_age=%llu wake_age=%llu first_job_age=%llu delayed_activity=%llu gain_ms=%llu reason=%s scope=retrospective_no_write\n",
+            shadow_ticket,(unsigned long long)shadow_at,P1596_GPU_SHADOW_MS,ms,ms,
+            (unsigned long long)(shadow_quiet==UINT64_MAX?0:shadow_quiet),
+            (unsigned long long)(shadow_wake==UINT64_MAX?0:shadow_wake),
+            (unsigned long long)(shadow_first==UINT64_MAX?0:shadow_first),
+            (unsigned long long)shadow.delayed_activity,(unsigned long long)shadow.gain_ms,shadow.reason);
 }
 
 /*
@@ -4762,6 +4792,9 @@ hakios_mali_init(void)
 {
 	thread_t thread;
 
+    unsigned shadow_profile=0;
+    (void)PE_parse_boot_argn("c68",&shadow_profile,sizeof(shadow_profile));
+    p1596_gpu_shadow_profile=shadow_profile==1;
 	(void)PE_parse_boot_argn("mali_fastmap", &mali_fastmap, sizeof(mali_fastmap));
 	(void)PE_parse_boot_argn("mali_trace", &mali_trace, sizeof(mali_trace));
 	(void)PE_parse_boot_argn("mali_pll", &mali_pll, sizeof(mali_pll));
