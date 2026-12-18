@@ -1542,3 +1542,60 @@ bool hakios_p1595_cmu_mif_live(uint32_t *mif_pll_khz, uint32_t *ddrphy2x_khz, ui
 	if (mif_mux) *mif_mux = ok ? mux : 0u;
 	return ok;
 }
+
+/* Independent read-only endpoint. Never reached by the governor or IRQ path.
+ * Read only the path selected by each snapshot; do not touch APM/OPP state. */
+#include "hakios.p1596_mif_switch_v2.h"
+
+static void
+mifs_snapshot(vm_offset_t top, vm_offset_t mif, struct mifs_snap *s)
+{
+ s->ddr_mux=rd(mif,MIFS_DDR_MUX_OFF);
+ if (s->ddr_mux & P545_BUSY) return;
+ if (s->ddr_mux & 1u) {
+  s->top_mux=rd(top,MIFS_TOP_MUX_OFF);
+  s->top_gate=rd(top,MIFS_TOP_GATE_OFF);
+  if(s->top_mux & P545_BUSY) return;
+ }
+ const struct mifs_path *p=&mifs_paths[mifs_parent_for(s)];
+ if(p->source) s->source=rd(s->ddr_mux & 1u ? top : mif,p->source);
+ if(p->div) s->div=rd(top,p->div);
+ if(p->div2) s->div2=rd(top,p->div2);
+}
+
+static int
+p1596_mif_switch_v2_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req)
+{
+ static vm_offset_t top,mif;
+ struct mifs_snap first={0},second={0};
+ struct mifs_rate rate={MIFS_MAP_FAIL,MIFS_UNKNOWN,0};
+ char out[640];
+ uint64_t at;
+ if (!HAKIOS_SOC_HAS(APM_MBOX_PA)) return ENODEV;
+ lck_mtx_lock(&acpm_lock);
+ if (!acpm_ready) {
+  lck_mtx_unlock(&acpm_lock);
+  return ENXIO;
+ }
+ if (!top) top=ml_io_map(EXYNOS_CMU_TOP_PA,0x4000);
+ if (!mif) mif=ml_io_map(CMU_MIF_PA,0x2000);
+ if(top && mif) {
+  mifs_snapshot(top,mif,&first);
+  __builtin_arm_dsb(15);
+  mifs_snapshot(top,mif,&second);
+  rate=mifs_decode(&first,&second);
+ }
+ at=mach_absolute_time();
+ lck_mtx_unlock(&acpm_lock);
+ snprintf(out,sizeof(out),
+   "version=2 quality=%s ddrphy2x_khz=%u ddr_mux_a=0x%x ddr_mux_b=0x%x "
+   "top_mux_a=0x%x top_mux_b=0x%x top_gate_a=0x%x top_gate_b=0x%x "
+   "source_a=0x%x source_b=0x%x div_a=0x%x div_b=0x%x div2_a=0x%x div2_b=0x%x "
+   "parent=%s gate=raw_only scope=selected_leaf_not_dram at=%llu",
+   mifs_quality_names[rate.quality],rate.khz,first.ddr_mux,second.ddr_mux,
+   first.top_mux,second.top_mux,first.top_gate,second.top_gate,
+   first.source,second.source,first.div,second.div,first.div2,second.div2,
+   mifs_parent_names[rate.parent],(unsigned long long)at);
+ return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1596_mif_switch_v2,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1596_mif_switch_v2_sysctl,"A","P1596 v2 selected DDRPHY2X clock, diagnostic only");
