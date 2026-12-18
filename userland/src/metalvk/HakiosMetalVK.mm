@@ -129,9 +129,21 @@ sayLine(const char *text)
 		n = sizeof(line) - 1;
 		line[n - 1] = '\n';
 	}
-	pthread_mutex_lock(&lock);
+	// New bounded Pride breadcrumbs are best-effort serial only. Leave the
+	// normal logger, legacy witnesses, and all audio/video policies unchanged.
+	const bool prideResource = strncmp(text, "p1596-pride-resource: ", sizeof("p1596-pride-resource: ") - 1) == 0;
+	if (prideResource) {
+		if (pthread_mutex_trylock(&lock) != 0) return;
+	} else {
+		pthread_mutex_lock(&lock);
+	}
 	if (consoleFd == -2) {
 		consoleFd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	}
+	if (prideResource) {
+		if (consoleFd >= 0) (void)write(consoleFd, line, (size_t)n);
+		pthread_mutex_unlock(&lock);
+		return;
 	}
     /* Preserve every line on console. Skip duplicate storage/NSLog only
      * for exact routine rows and a complete successful console write. */

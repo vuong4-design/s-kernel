@@ -65,6 +65,83 @@ static std::atomic<uint64_t> gPasses,gDraws,gPassPixels,gDispatches,gBlits,gBigg
 // Where the time goes on the CPU side of the bridge: pipeline, library and function creation (count, total and slowest, in microseconds), and the
 // last commits with what each held and how long the GPU took (commit to completion).
 static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
+// Diagnostic-only, non-persistent, using the already installed bridge log hook.
+enum class PrideBucket : unsigned { Cmd, Tex, Bind, Dict, Progress, Release, Refusal, Count };
+static constexpr unsigned prideCaps[]={6,8,6,8,8,4,4};
+static constexpr unsigned prideBucketCount=static_cast<unsigned>(PrideBucket::Count);
+static_assert(sizeof(prideCaps)/sizeof(prideCaps[0])==prideBucketCount);
+static std::atomic<unsigned> prideBudget[prideBucketCount]{},prideSequence{0},prideNextId{0};
+struct PrideMeta {
+ unsigned q=0,c=0,t=0,parent=0,kind=0,ok=1,why=0;
+ unsigned fmt=0,type=0,usage=0,storage=0,samples=0,mips=0;
+};
+static bool prideTraceEnabled() {
+ static const bool enabled=[] {
+  const char *name=getprogname();
+  if(!name || strcmp(name,"PridePosterExtension"))return false;
+  char args[4096]={};size_t n=sizeof(args)-1;
+  // Reuse the exact opt-in P1596-DIAG profile. The installer locks the full
+  // boot-argument string, so no new boot token or safety-profile change.
+  return sysctlbyname("kern.bootargs",args,&n,nullptr,0)==0 && n<sizeof(args) &&
+         s9_has_boot_flag(args,"c68=1");
+ }();
+ return enabled && native_bridge_metal_log_hook!=nullptr;
+}
+// No new ObjC ivars: private framework compatibility must not depend on
+// changing the layouts under investigation. Address keys stay here, never in
+// a record. Factories insert newly allocated objects before publication;
+// dealloc erases them before the allocator can reuse the address.
+struct PrideIdentity {unsigned id=0,queue=0;};
+struct PrideSlot {std::atomic<uintptr_t> key{0};std::atomic<unsigned> id{0},queue{0};};
+static constexpr unsigned prideSlotsCount=96;
+static PrideSlot prideSlots[prideSlotsCount];
+static bool pridePending(PrideBucket bucket) {
+ const unsigned k=static_cast<unsigned>(bucket);
+ return prideTraceEnabled() && prideBudget[k].load(std::memory_order_relaxed)<=prideCaps[k];
+}
+static PrideIdentity prideIdentity(__unsafe_unretained id object,unsigned q=0,bool add=false,bool retire=false) {
+ if(!object || !prideTraceEnabled())return {};
+ const uintptr_t key=(uintptr_t)(__bridge const void *)object;
+ const unsigned start=(unsigned)((key>>4)^(key>>15))%prideSlotsCount;
+ for(unsigned i=0;i<prideSlotsCount;++i) {
+  PrideSlot &slot=prideSlots[(start+i)%prideSlotsCount];
+  uintptr_t seen=slot.key.load(std::memory_order_acquire);
+  if(seen==key) {
+   PrideIdentity result{slot.id.load(std::memory_order_relaxed),slot.queue.load(std::memory_order_relaxed)};
+   if(retire)slot.key.store(0,std::memory_order_release);
+   return result;
+  }
+  if(add && !seen && slot.key.compare_exchange_strong(seen,1,std::memory_order_acq_rel)) {
+   const unsigned issued=prideNextId.fetch_add(1,std::memory_order_relaxed)+1;
+   slot.id.store(issued,std::memory_order_relaxed);slot.queue.store(q,std::memory_order_relaxed);
+   slot.key.store(key,std::memory_order_release);
+   return {issued,q};
+  }
+ }
+ // Missing/overflowed identity suppresses joins rather than reusing an ID.
+ return {};
+}
+static void prideTrace(PrideBucket bucket,const char *event,PrideMeta m={}) {
+ if(!prideTraceEnabled())return;
+ const unsigned k=static_cast<unsigned>(bucket),cap=prideCaps[k];
+ unsigned count=prideBudget[k].load(std::memory_order_relaxed);
+ do {
+  if(count>cap)return;
+ }while(!prideBudget[k].compare_exchange_weak(count,count+1,std::memory_order_relaxed));
+ // One marker per bucket denotes at least one suppressed row.
+ if(count==cap){event="budget";m={};m.kind=k;m.ok=0;m.why=1;}
+ const unsigned seq=prideSequence.fetch_add(1,std::memory_order_relaxed)+1;
+ uint64_t tid=0;(void)pthread_threadid_np(nullptr,&tid);
+ char row[320];
+ const int n=snprintf(row,sizeof(row),
+  "p1596-pride-resource: v=1 pid=%d seq=%u tid=%llu up_us=%llu event=%s q=%u c=%u t=%u parent=%u kind=%u ok=%u why=%u fmt=%u type=%u usage=%u storage=%u samples=%u mips=%u",
+  getpid(),seq,(unsigned long long)tid,(unsigned long long)nowUs(),event,m.q,m.c,m.t,m.parent,m.kind,m.ok,m.why,
+  m.fmt,m.type,m.usage,m.storage,m.samples,m.mips);
+ if(n>0 && static_cast<size_t>(n)<sizeof(row))native_bridge_metal_log_hook(row);
+}
+static void prideIdentityGap(unsigned kind) {
+ PrideMeta m={};m.kind=kind;m.ok=0;m.why=1;prideTrace(PrideBucket::Refusal,"identity_gap",m);
+}
 static bool p1575Collections(){
  static const bool on=[] {
   const char *name=getprogname();if(!name || strcmp(name,"CollectionsPoster"))return false;
@@ -843,8 +920,30 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
        swizzleWord(d.swizzle)};
  return true;
 }
+static void prideTexture(const char *event,NBTexture *tex,unsigned kind,unsigned why=0,NBTexture *parent=nil,
+                         const NmbTextureDescriptor *requested=nullptr) {
+ if(!prideTraceEnabled())return;
+ const auto bucket=tex?PrideBucket::Tex:PrideBucket::Refusal;
+ // Track only emitted factory observations. Later binds may lack an ID, and
+ // must not invent a connection to some nearby factory call.
+ if(!pridePending(bucket))return;
+ PrideMeta m={};m.kind=kind;m.why=why;m.ok=tex!=nil;
+ if(parent)m.parent=prideIdentity(parent).id;
+ NmbTextureDescriptor observed={};
+ if(tex){m.t=prideIdentity(tex,0,true).id;if(!m.t){prideIdentityGap(3);return;}observed=tex.descriptor;requested=&observed;}
+ if(requested) {
+  m.fmt=(unsigned)requested->format;m.type=(unsigned)requested->type;m.usage=(unsigned)requested->usage;
+  m.storage=(unsigned)((requested->options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);
+  m.samples=(unsigned)requested->samples;m.mips=(unsigned)requested->levels;
+ }
+ prideTrace(bucket,event,m);
+}
 @implementation NBTexture
-- (void)dealloc {nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
+- (void)dealloc {
+ const unsigned traceId=prideIdentity(self,0,false,true).id;
+ if(traceId){PrideMeta m={};m.t=traceId;prideTrace(PrideBucket::Release,"texture_release",m);}
+ nmb_texture_release(_handle);if(_surface)CFRelease(_surface);
+}
 - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
 - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)_descriptor.format;}
 - (NSUInteger)width {return _descriptor.width;}
@@ -889,10 +988,11 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 }
 NB_RESOURCE_SPI
 - (id<MTLTexture>)view:(NmbTexture *)handle {
- if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+ if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());prideTexture("texture_view",nil,3,1,self);return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
  if(_surface)view.surface=(IOSurfaceRef)CFRetain(_surface);
+ prideTexture("texture_view",view,3,0,self);
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
@@ -1473,6 +1573,23 @@ static MTLBarrierScope barrierScopeOf(const id<MTLResource> __unsafe_unretained 
  }
  return scope;
 }
+static void prideCommand(const char *event,PrideBucket bucket,__unsafe_unretained NBCommandBuffer *buffer,unsigned ok=1,unsigned why=0) {
+ const bool retire=bucket==PrideBucket::Release;
+ if(!retire && !pridePending(bucket))return;
+ const auto identity=prideIdentity(buffer,0,false,retire);
+ if(!identity.id)return;
+ PrideMeta m={};m.q=identity.queue;m.c=identity.id;m.ok=ok;m.why=why;
+ prideTrace(bucket,event,m);
+}
+static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unretained NBTexture *texture,unsigned role,unsigned ok,unsigned why=0) {
+ const auto bucket=ok?PrideBucket::Bind:PrideBucket::Refusal;
+ if(!pridePending(bucket))return;
+ const auto identity=prideIdentity(buffer);
+ if(!identity.id)return;
+ PrideMeta m={};m.q=identity.queue;m.c=identity.id;m.kind=role;m.ok=ok;m.why=why;
+ if(texture)m.t=prideIdentity(texture).id;
+ prideTrace(bucket,"texture_bind",m);
+}
 @implementation NBEncoder
 - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 - (bool)check:(bool)ok what:(const char *)what {
@@ -1496,10 +1613,12 @@ static MTLBarrierScope barrierScopeOf(const id<MTLResource> __unsafe_unretained 
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
- if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+ if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){prideBind(_commandBuffer,nil,stage+1,0,1);[_commandBuffer refuse:@"foreign texture"];return;}
  if(texture)[_commandBuffer.resourceOwners addObject:texture];
  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
- [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
+ const bool ok=nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index);
+ if(texture || !ok)prideBind(_commandBuffer,(NBTexture *)texture,stage+1,ok,ok?0:2);
+ [self check:ok what:"setTexture"];
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
@@ -1885,6 +2004,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 - (void)dealloc {
  if(_p1576Id){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u buffer=%u event=buffer_release committed=%u age_us=%llu",getpid(),_queue.p1576Id,_p1576Id,(unsigned)self.committed,(unsigned long long)(nowUs()-createdUs));p1575NativeRow(line);}
  if(_s9UserDictionary) s9P11Trace("command-dealloc",self,_handle,_s9UserDictionary,false);
+ prideCommand("command_release",PrideBucket::Release,self);
  nmb_command_buffer_release(_handle);
 }
 - (NSMutableDictionary *)userDictionary {
@@ -1894,6 +2014,8 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
   return nil;
  }
  gP1UserDictReads++;
+ prideCommand("dict_enter",PrideBucket::Dict,self);
+ NSMutableDictionary *tracedReturn=nil;
  if(s9P11TraceOn())s9P11Trace("userdict-enter",self,_handle,_s9UserDictionary,true);
  @synchronized(self) {
   if(!_s9UserDictionary) {
@@ -1933,8 +2055,11 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
    if(reported==0)NBSAY(@"native-metal-p1mps: command=%p read=%u EMPTY after second getter",(__bridge void *)self,p1MPSReads);
   }
   if(s9P11TraceOn())s9P11Trace("userdict-return",self,_handle,_s9UserDictionary,false);
-  return _s9UserDictionary;
+  if(!pridePending(PrideBucket::Dict))return _s9UserDictionary;
+  tracedReturn=_s9UserDictionary;
  }
+ prideCommand("dict_return",PrideBucket::Dict,self,tracedReturn!=nil);
+ return tracedReturn;
 }
 - (id<MTLCommandQueue>)commandQueue {return (id<MTLCommandQueue>)_queue;}
 - (BOOL)retainedReferences {return YES;}
@@ -2010,18 +2135,20 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  }
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   if(!a.texture)return true;
-  if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
+  if(![(id)a.texture isKindOfClass:[NBTexture class]]){prideBind(self,nil,4,0,1);return false;}
   NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
   [_resourceOwners addObject:texture];
+  prideBind(self,texture,4,1);
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   return true;
  };
  // The texture a resolving store action writes (VectorKit draws the map four times multisampled and resolves it into its drawable).
  auto resolve=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassResolve &out)->bool {
   if(!a.texture || !a.resolveTexture)return true;
-  if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
+  if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]]){prideBind(self,nil,5,0,1);return false;}
   NBTexture *texture=(NBTexture *)a.resolveTexture;if(texture.surface)[_surfaces addObject:texture];
   [_resourceOwners addObject:texture];
+  prideBind(self,texture,5,1);
   out.texture=texture.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
   return true;
  };
@@ -2066,6 +2193,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
 // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
 - (void)didSchedule {
+ prideCommand("scheduled",PrideBucket::Progress,self);
  {
   const uint64_t took=nowUs()-self.committedUs;
   std::lock_guard<std::mutex> lock(gCommitLock);
@@ -2090,6 +2218,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  flushSurfaces(_surfaces);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
+ prideCommand("owners_release",PrideBucket::Progress,self,1,self.failedLocally?1:0);
  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  NSArray *completedHandlers;
@@ -2109,6 +2238,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  if(_s9UserDictionary) s9P11Trace("command-commit",self,_handle,_s9UserDictionary,false);
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
+ prideCommand("commit_request",PrideBucket::Progress,self);
  if(_p1576Id){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u buffer=%u event=commit_request draws=%u dispatches=%u blits=%u scope=not_gpu_completion",getpid(),_queue.p1576Id,_p1576Id,encodedWork.draws,encodedWork.dispatches,encodedWork.blits);p1575NativeRow(line);}
  self.committedUs=nowUs();
  commitCpu=threadCpuUs();commitTid=threadIdLow();sampleWindowClose();
@@ -2133,11 +2263,14 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
-     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {[self fireEarly];return;}
+     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+    prideCommand("submit_return",PrideBucket::Progress,self);[self fireEarly];return;
+   }
   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
  }
  self.failedLocally=YES;gCommitFailures++;
+ prideCommand("submit_return",PrideBucket::Refusal,self,0,1);
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
 }
 - (void)fireEarly {
@@ -2223,6 +2356,7 @@ static void completed(void *context) {
 @implementation NBQueue
 - (void)dealloc {
  if(_p1576Id){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u event=release buffers=%u age_us=%llu",getpid(),_p1576Id,self.p1576Buffers,(unsigned long long)(nowUs()-_p1576Born));p1575NativeRow(line);}
+ (void)prideIdentity(self,0,false,true);
  nmb_queue_release(_handle);
 }
 - (void)insertDebugCaptureBoundary {}   // GPU capture tools only
@@ -2234,11 +2368,25 @@ static void completed(void *context) {
  uint64_t bufferWall79=trace76?nowUs()-began76:0;
  capture79.emit(_p1576Id,"buffer");
  if(trace76){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u buffer=%u event=buffer_create ok=%u us=%llu",getpid(),_p1576Id,trace76,(unsigned)(handle!=nullptr),(unsigned long long)bufferWall79);p1575NativeRow(line);}
- if(!handle){NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
+ const unsigned traceQueue=prideIdentity(self).id;
+ if(!handle){
+  NBLOG(@"native-metal: commandBuffer refused: %@",lastError());
+  if(traceQueue){PrideMeta m={};m.q=traceQueue;m.ok=0;m.why=1;prideTrace(PrideBucket::Refusal,"command_create",m);}
+  return nil;
+ }
  if(_p1576Id)@synchronized(self){self.p1576Buffers++;}
- NBCommandBuffer *commandBuffer=[NBCommandBuffer new];commandBuffer.handle=handle;commandBuffer.queue=self;commandBuffer.p1576Id=trace76;return (id<MTLCommandBuffer>)commandBuffer;
+ NBCommandBuffer *commandBuffer=[NBCommandBuffer new];commandBuffer.handle=handle;commandBuffer.queue=self;commandBuffer.p1576Id=trace76;
+ if(traceQueue && commandBuffer && (pridePending(PrideBucket::Cmd)||pridePending(PrideBucket::Dict)||
+                                    pridePending(PrideBucket::Bind)||pridePending(PrideBucket::Progress))) {
+  if(prideIdentity(commandBuffer,traceQueue,true).id)prideCommand("command_create",PrideBucket::Cmd,commandBuffer);
+  else prideIdentityGap(2);
+ }
+ return (id<MTLCommandBuffer>)commandBuffer;
 }
-- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {return [self commandBuffer];}
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
+ if(pridePending(PrideBucket::Cmd)){PrideMeta m={};m.q=prideIdentity(self).id;m.kind=1;if(m.q)prideTrace(PrideBucket::Cmd,"command_variant",m);}
+ return [self commandBuffer];
+}
 - (void)setSubmissionQueue:(dispatch_queue_t)queue {(void)queue;}   // submission happens on the caller's thread here
 // setCompletionQueue: is the property's setter.
 // GPU priorities are not applied (one hardware queue): reported as not applied.
@@ -2247,7 +2395,10 @@ static void completed(void *context) {
 // What a new Metal queue reports (MTLIOAccelCommandQueue: normal 1, background 3). RenderBox and Core Image read both before any frame.
 - (NSUInteger)getGPUPriority {return 1;}
 - (NSUInteger)getBackgroundGPUPriority {return 3;}
-- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {(void)d;return [self commandBuffer];}
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {
+ if(pridePending(PrideBucket::Cmd)){PrideMeta m={};m.q=prideIdentity(self).id;m.kind=2;if(m.q)prideTrace(PrideBucket::Cmd,"command_variant",m);}
+ (void)d;return [self commandBuffer];
+}
 @end
 
 // ---- the device ----
@@ -2665,7 +2816,9 @@ static void p1273LayoutPlan(MTLTextureDescriptor *d,unsigned selector,bool backe
  capture79.emit(trace76,"create");
  if(trace76){char line[256];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u event=create ok=%u us=%llu runtime_wall_us=%llu runtime_cpu_ns=%llu room_deferred=1",getpid(),trace76,(unsigned)(handle!=nullptr),(unsigned long long)total79,(unsigned long long)wall77,(unsigned long long)(cpu77==UINT64_MAX || after77==UINT64_MAX || after77<cpu77?UINT64_MAX:after77-cpu77));p1575NativeRow(line);}
  if(!handle)return nil;
- NBQueue *queue=[NBQueue new];queue.handle=handle;queue.p1576Id=trace76;queue.p1576Born=began76;return (id<MTLCommandQueue>)queue;
+ NBQueue *queue=[NBQueue new];queue.handle=handle;queue.p1576Id=trace76;queue.p1576Born=began76;
+ if(queue && prideTraceEnabled() && !prideIdentity(queue,0,true).id)prideIdentityGap(1);
+ return (id<MTLCommandQueue>)queue;
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
  if(!d)return nil;
@@ -2796,10 +2949,11 @@ static void p1273LayoutPlan(MTLTextureDescriptor *d,unsigned selector,bool backe
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  p1575Work(1,"texture");
  P141Scope p1543_texture(4);
- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor)){prideTexture("texture_create",nil,1,1);return nil;}
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
- if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;return (id<MTLTexture>)texture;
+ if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());prideTexture("texture_create",nil,1,2,nil,&descriptor);return nil;}
+ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ prideTexture("texture_create",texture,1);return (id<MTLTexture>)texture;
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
 // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
@@ -2809,17 +2963,17 @@ static void p1273LayoutPlan(MTLTextureDescriptor *d,unsigned selector,bool backe
  // A planar surface (Apple's lossless-compressed BGRA spelling has one plane, video formats two) is imported whole; the texture starts at
  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
- if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
+ if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);prideTexture("texture_create",nil,2,1);return nil;}
  if(planes)gSurfacePlanar++;
  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
- if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1)){refuseSurface(2,surface,d,plane,(uintptr_t)base,0);return nil;}
+ if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1)){refuseSurface(2,surface,d,plane,(uintptr_t)base,0);prideTexture("texture_create",nil,2,2);return nil;}
  const uintptr_t start=planes?(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,plane):(uintptr_t)base;
  const size_t row=planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface);
- if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);prideTexture("texture_create",nil,2,3);return nil;}
  const size_t bytes=(allocation+page-1)&~(page-1);
- NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);prideTexture("texture_create",nil,2,4);return nil;}
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
- if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);prideTexture("texture_create",nil,2,5);return nil;}
  gSurfaceTextures++;gSaidSurfaceTextures++;
  if(firstTime(gSaidSurface)) {
   const OSType format=IOSurfaceGetPixelFormat(surface);
@@ -2827,7 +2981,7 @@ static void p1273LayoutPlan(MTLTextureDescriptor *d,unsigned selector,bool backe
    "%zu bytes a row",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)d.usage,(unsigned long)plane,
    (char)(format>>24),(char)(format>>16),(char)(format>>8),(char)format,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),row);
  }
- texture.surface=(IOSurfaceRef)CFRetain(surface);return (id<MTLTexture>)texture;
+ texture.surface=(IOSurfaceRef)CFRetain(surface);prideTexture("texture_create",texture,2);return (id<MTLTexture>)texture;
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);

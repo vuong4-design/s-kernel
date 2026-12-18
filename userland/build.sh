@@ -621,6 +621,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				-framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -lobjc \
 				-o obj/HakiosMetalVK.dylib src/metalvk/HakiosMetalVKOpen.mm src/metalvk/NativeBridgeMetalFrontend.mm \
 				obj/hakios_metal_shown.o $V/libmetal2vulkan.dylib
+			grep -aq 'p1596-pride-resource:' obj/HakiosMetalVK.dylib || {
+				echo "build.sh: missing Pride resource diagnostic witness"; exit 1;
+			}
 			grep -aq 'p1564-registration:' obj/HakiosMetal && grep -aq 'p1564-open-coord:' obj/HakiosMetalVK.dylib || {
 				echo "build.sh: missing P1564 Metal initialization witnesses"; exit 1;
 			}
