@@ -1,0 +1,332 @@
+--- a/crates/metal2vulkan/src/lib.rs
++++ b/crates/metal2vulkan/src/lib.rs
+@@ -34,6 +34,8 @@
+ pub(crate) mod memory;
+ pub mod metal;
+ pub mod pipeline;
++#[doc(hidden)]
++pub mod p1596_format_trace;
+ pub mod reflection;
+ pub(crate) mod spirv;
+ // The SPIR-V grammar's opcodes and enumerants the translator names, generated from Khronos's grammar.
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -674,6 +674,40 @@
+     }
+ }
+
++// These are Metal argument slots, not Vulkan binding numbers. The selected view is a
++// lowering input, not a promise that VkImageView creation occurred.
++fn p1596_format_slot(
++    branch: i32,
++    s: &SlotPlan,
++    texel: TexelClass,
++    view: Option<vk::Format>,
++    spv: crate::spv::ImageFormat,
++    alias: Option<bool>,
++) {
++    use crate::p1596_format_trace as trace;
++    let mut hit = trace::Hit::at(branch);
++    hit.stage = match s.slot.stage {
++        Stage::Kernel => 0,
++        Stage::Vertex => 1,
++        Stage::Fragment => 2,
++        Stage::Object => 3,
++        Stage::Mesh => 4,
++    };
++    hit.slot = s.slot.index as i32;
++    hit.access = i32::from(s.uses.read) | (i32::from(s.uses.write) << 1)
++        | (i32::from(s.uses.atomic) << 2);
++    hit.texel = match texel {
++        TexelClass::Float => 0,
++        TexelClass::Sint => 1,
++        TexelClass::Uint => 2,
++        TexelClass::Uint64 => 3,
++    };
++    hit.vk_view = view.map_or(trace::UNKNOWN, |view| view.as_raw());
++    hit.spv = spv as i32;
++    hit.alias = alias.map_or(trace::UNKNOWN, i32::from);
++    trace::push(hit);
++}
++
+ /// The format a storage slot is declared with and its class: the slot's `StorageImageChoice` from
+ /// the lowering inputs, or, without one, a formatless `Identity` declaration where the profile can
+ /// access it without a format; otherwise the format is an input the caller must supply
+@@ -761,6 +795,10 @@
+         return Err(Unsupported::needs_any_of(Feature::Format, vec![missing]).into());
+     }
+     if crate::spirv::requirements::extended_format(format) && !images.storage_extended_formats {
++        p1596_format_slot(
++            crate::p1596_format_trace::TYPED, s, texel,
++            Some(choice.vk_format), format, Some(choice.alias.is_some()),
++        );
+         return Err(needs(
+             Feature::Format,
+             VkFeature::ShaderStorageImageExtendedFormats,
+@@ -850,6 +888,11 @@
+     } else {
+         vec![extended, without]
+     };
++    p1596_format_slot(
++        crate::p1596_format_trace::ULONG, s, TexelClass::Uint64,
++        declared.then_some(vk::Format::R32G32_UINT), crate::spv::ImageFormat::Rg32ui,
++        cx.inputs.storage_images.get(&s.slot).map(|choice| choice.alias.is_some()),
++    );
+     Err(Unsupported::needs_any_of(Feature::Format, routes).into())
+ }
+
+--- a/crates/metal2vulkan/src/spirv/requirements/mod.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/mod.rs
+@@ -616,6 +616,9 @@
+             }
+         }
+         if storage && extended_format(img.format) {
++            let mut hit = crate::p1596_format_trace::Hit::at(crate::p1596_format_trace::REQUIRED_TYPE);
++            hit.spv = img.format as i32;
++            crate::p1596_format_trace::push(hit);
+             self.cap(Cap::StorageImageExtendedFormats);
+             self.feat(VkFeature::ShaderStorageImageExtendedFormats);
+         }
+--- a/crates/metal2vulkan/src/device/check.rs
++++ b/crates/metal2vulkan/src/device/check.rs
+@@ -38,6 +38,10 @@
+             }
+         }
+         if let Some(&x) = req.features.difference(&f.enabled.features).next() {
++            if x == VkFeature::ShaderStorageImageExtendedFormats {
++                use crate::p1596_format_trace as trace;
++                trace::push(trace::Hit::at(trace::PROFILE_REFUSED));
++            }
+             return Err(Capability::Feature(x));
+         }
+         if let Some(&x) = req.extensions.difference(&f.enabled.extensions).next() {
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -1374,6 +1374,38 @@
+     record(core, tables, call, Counts::Direct(dispatch), None).map(drop)
+ }
+
++// Associate only events observed during this particular settle call with its bound
++// Metal table. No texture contents, capability query, or GPU synchronization.
++fn p1596_observe_settle<T>(
++    pipeline: &ComputePipelineState,
++    table: &ArgumentTable,
++    call: impl FnOnce() -> Result<T, Error>,
++) -> Result<T, Error> {
++    use metal2vulkan::p1596_format_trace as trace;
++    let mark = trace::mark();
++    let result = call();
++    if let Some(mark) = mark {
++        trace::annotate(mark, |hit| {
++            hit.pipeline = pipeline.identifier_value();
++            if hit.stage != 0 || hit.slot < 0 {
++                return;
++            }
++            let Some(texture) = table.textures.get(&(hit.slot as u32)) else { return };
++            hit.metal_format = texture.pixel_format().as_raw() as i32;
++            hit.metal_type = texture.texture_type().as_raw() as i32;
++            hit.metal_usage = texture.usage().as_raw() as i32;
++            hit.samples = texture.sample_count() as i32;
++            if let Ok(plan) = texture.image_plan() {
++                hit.vk_base = plan.format.as_raw();
++                hit.vk_type = plan.image_type.as_raw();
++                hit.vk_usage = plan.usage.as_raw() as i32;
++                hit.vk_flags = plan.flags.as_raw() as i32;
++            }
++        });
++    }
++    result
++}
++
+ /// Where a recorded dispatch's group counts come from.
+ enum Counts<'a> {
+     /// The dispatch's own, each region's (`vkCmdDispatch`).
+@@ -1441,10 +1473,14 @@
+         sampler_maps.apply(&mut state);
+         let (variant, plan, dispatch, flat) = match (direct, gpu) {
+             (Some(dispatch), _) => {
+-                let (variant, plan) = pipeline.settle(&state.shape(), &dispatch, tables.forms)?;
++                let (variant, plan) = p1596_observe_settle(pipeline, tables.table, || {
++                    pipeline.settle(&state.shape(), &dispatch, tables.forms)
++                })?;
+                 (variant, plan, dispatch, None)
+             }
+-            (None, Some(gpu)) => match settle_indirect(pipeline, gpu, &state.shape())? {
++            (None, Some(gpu)) => match p1596_observe_settle(pipeline, tables.table, || {
++                settle_indirect(pipeline, gpu, &state.shape())
++            })? {
+                 Some((variant, plan, indirect)) => {
+                     let dispatch = flat_dispatch(indirect.threads_per_threadgroup);
+                     (variant, plan, dispatch, Some((gpu, indirect)))
+--- /dev/null
++++ b/crates/metal2vulkan/src/p1596_format_trace.rs
+@@ -0,0 +1,169 @@
++//! P1596 diagnostic metadata only, returned to the opted-in frontend, never a capability.
++use std::cell::Cell;
++
++pub const TYPED: i32 = 1;
++pub const ULONG: i32 = 2;
++pub const REQUIRED_TYPE: i32 = 3;
++pub const PROFILE_REFUSED: i32 = 4;
++pub const UNKNOWN: i32 = -1;
++pub const ROWS: usize = 4;
++
++#[repr(C)]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Hit {
++    pub pipeline: u64,
++    pub branch: i32,
++    pub stage: i32,
++    pub slot: i32,
++    pub access: i32,
++    pub texel: i32,
++    pub vk_view: i32,
++    pub spv: i32,
++    pub alias: i32,
++    pub metal_format: i32,
++    pub metal_type: i32,
++    pub metal_usage: i32,
++    pub samples: i32,
++    pub vk_base: i32,
++    pub vk_type: i32,
++    pub vk_usage: i32,
++    pub vk_flags: i32,
++}
++
++impl Hit {
++    pub const fn at(branch: i32) -> Self {
++        Self {
++            pipeline: 0, branch, stage: UNKNOWN, slot: UNKNOWN, access: UNKNOWN,
++            texel: UNKNOWN, vk_view: UNKNOWN, spv: UNKNOWN, alias: UNKNOWN,
++            metal_format: UNKNOWN, metal_type: UNKNOWN, metal_usage: UNKNOWN,
++            samples: UNKNOWN, vk_base: UNKNOWN, vk_type: UNKNOWN, vk_usage: UNKNOWN,
++            vk_flags: UNKNOWN,
++        }
++    }
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct Batch {
++    pub len: u32,
++    pub lost: u32,
++    pub rows: [Hit; ROWS],
++}
++
++impl Batch {
++    const EMPTY: Self = Self { len: 0, lost: 0, rows: [Hit::at(0); ROWS] };
++}
++
++thread_local! {
++    static ACTIVE: Cell<Option<Batch>> = const { Cell::new(None) };
++}
++
++struct Restore(Option<Batch>);
++
++impl Drop for Restore {
++    fn drop(&mut self) {
++        let _ = ACTIVE.try_with(|slot| slot.set(self.0));
++    }
++}
++
++/// A C bridge call owns its bounded synchronous evidence. Restore an enclosing scope on unwind.
++pub fn capture<T>(call: impl FnOnce() -> T) -> (T, Batch) {
++    let Ok(prior) = ACTIVE.try_with(|slot| slot.replace(Some(Batch::EMPTY))) else {
++        return (call(), Batch::EMPTY);
++    };
++    let _restore = Restore(prior);
++    let result = call();
++    let batch = ACTIVE.try_with(Cell::take).ok().flatten().unwrap_or(Batch::EMPTY);
++    (result, batch)
++}
++
++fn update(change: impl FnOnce(&mut Batch)) {
++    let _ = ACTIVE.try_with(|slot| {
++        if let Some(mut batch) = slot.get() {
++            change(&mut batch);
++            slot.set(Some(batch));
++        }
++    });
++}
++
++pub fn push(hit: Hit) {
++    update(|batch| {
++        if batch.rows[..batch.len as usize].contains(&hit) {
++            return;
++        }
++        if let Some(row) = batch.rows.get_mut(batch.len as usize) {
++            *row = hit;
++            batch.len += 1;
++        } else {
++            batch.lost = batch.lost.saturating_add(1);
++        }
++    });
++}
++
++pub fn mark() -> Option<usize> {
++    ACTIVE.try_with(|slot| slot.get().map(|batch| batch.len as usize)).ok().flatten()
++}
++
++pub fn annotate(mark: usize, mut change: impl FnMut(&mut Hit)) {
++    update(|batch| {
++        if let Some(rows) = batch.rows.get_mut(mark..batch.len as usize) {
++            for row in rows {
++                change(row);
++            }
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn layout() {
++        assert_eq!(std::mem::size_of::<Hit>(), 72);
++        assert_eq!(std::mem::size_of::<Batch>(), 296);
++        assert_eq!(std::mem::offset_of!(Batch, rows), 8);
++    }
++
++    #[test]
++    fn boundary_order_and_unknowns() {
++        assert_eq!(mark(), None);
++        push(Hit::at(TYPED));
++        let (ok, batch) = capture(|| {
++            let start = mark().unwrap();
++            for branch in [TYPED, TYPED, ULONG, REQUIRED_TYPE, PROFILE_REFUSED, 5] {
++                push(Hit::at(branch));
++            }
++            annotate(start, |row| row.pipeline = 4242);
++            false
++        });
++        assert!(!ok);
++        assert_eq!((batch.len, batch.lost), (4, 1));
++        assert_eq!(batch.rows.map(|row| row.branch), [TYPED, ULONG, REQUIRED_TYPE, PROFILE_REFUSED]);
++        assert!(batch.rows.iter().all(|row| row.pipeline == 4242 && row.slot == UNKNOWN));
++        assert_eq!(mark(), None);
++    }
++
++    #[test]
++    fn threads_nesting_and_unwind() {
++        let (_, batch) = capture(|| {
++            push(Hit::at(TYPED));
++            std::thread::spawn(|| {
++                assert_eq!(mark(), None);
++                let (_, found) = capture(|| push(Hit::at(REQUIRED_TYPE)));
++                assert_eq!(found.rows[0].branch, REQUIRED_TYPE);
++            }).join().unwrap();
++            let failed = std::panic::catch_unwind(|| capture(|| {
++                push(Hit::at(PROFILE_REFUSED));
++                panic!("fixture: nested call unwinds");
++            }));
++            assert!(failed.is_err());
++            let (_, nested) = capture(|| push(Hit::at(ULONG)));
++            assert_eq!(nested.rows[0].branch, ULONG);
++            assert_eq!(mark(), Some(1));
++        });
++        assert_eq!(batch.len, 1);
++        assert_eq!(batch.rows[0].branch, TYPED);
++        assert_eq!(mark(), None);
++    }
++}

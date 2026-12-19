@@ -274,6 +274,21 @@ bool nmb_compute_set_pipeline(NmbEncoder *, NmbComputePipeline *);
 bool nmb_compute_set_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t index);
 bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);
 
+/* P1596 read-only format refusal evidence; -1 means absent/not observed, not enum zero. */
+typedef struct {
+  uint64_t pipeline;
+  int32_t branch, stage, slot, access, texel, vk_view, spv, alias;
+  int32_t metal_format, metal_type, metal_usage, samples, vk_base, vk_type, vk_usage, vk_flags;
+} NmbP1596FormatHit;
+typedef struct {
+  uint32_t len, lost;
+  NmbP1596FormatHit rows[4];
+} NmbP1596FormatBatch;
+bool nmb_p1596_compute_dispatch_trace(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3],
+                                      bool threads, NmbP1596FormatBatch *);
+bool nmb_p1596_compute_indirect_trace(NmbEncoder *, NmbBuffer *, uint64_t offset,
+                                      const uint64_t per_group[3], NmbP1596FormatBatch *);
+
 /* Reset draw state before replaying a child; does not start/end/clear the pass. */
 bool nmb_render_begin_parallel_child(NmbEncoder *);
 bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);

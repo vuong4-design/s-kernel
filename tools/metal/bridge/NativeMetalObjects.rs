@@ -2153,6 +2153,36 @@ pub extern "C" fn nmb_compute_dispatch(encoder: *mut NmbEncoder, size: *const u6
     })
 }
 
+/// Trace wrappers call the very same dispatch entry points and leave LAST untouched.
+fn p1596_trace(
+    out: *mut metal2vulkan::p1596_format_trace::Batch,
+    call: impl FnOnce() -> bool,
+) -> bool {
+    if out.is_null() {
+        return call();
+    }
+    let (ok, batch) = metal2vulkan::p1596_format_trace::capture(call);
+    // SAFETY: the opted-in C++ caller provides one properly aligned writable batch.
+    unsafe { out.write(batch) };
+    ok
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_p1596_compute_dispatch_trace(
+    encoder: *mut NmbEncoder, size: *const u64, per_group: *const u64, threads: bool,
+    out: *mut metal2vulkan::p1596_format_trace::Batch,
+) -> bool {
+    p1596_trace(out, || nmb_compute_dispatch(encoder, size, per_group, threads))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_p1596_compute_indirect_trace(
+    encoder: *mut NmbEncoder, indirect: *mut NmbBuffer, offset: u64, per_group: *const u64,
+    out: *mut metal2vulkan::p1596_format_trace::Batch,
+) -> bool {
+    p1596_trace(out, || nmb_compute_dispatch_indirect(encoder, indirect, offset, per_group))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_begin_parallel_child(encoder: *mut NmbEncoder) -> bool {
     guard(false, || {

@@ -165,6 +165,15 @@ ios)
 	$STRIP -x -o out/ios/libmetal2vulkan.dylib target-ios/aarch64-apple-ios/release/libmetal2vulkan_bridge.dylib
 	[ -n "$KEEP" ] || rm -rf target-ios
 	echo "$M2V_RUNTIME_ID" > out/ios/built-from
+	# Ensure that the trace accompanies the exact linked runtime.
+	trace_symbols=$($NM -gU out/ios/libmetal2vulkan.dylib)
+	for trace_symbol in nmb_p1596_compute_dispatch_trace nmb_p1596_compute_indirect_trace; do
+		if ! printf '%s\n' "$trace_symbols" | awk '{print $NF}' | grep -Fx "_$trace_symbol" >/dev/null; then
+			echo "mk-metal2vulkan: missing linked Pride trace entry point $trace_symbol" >&2
+			exit 1
+		fi
+	done
+	echo "P1596 Pride format diagnostic: both linked dispatch trace entry points verified"
 	# P1573: prove the fixed alignment in the actual PATCHED runtime, then
 	# bind the proof to the exact dylib. Unknown source => no lazy answer.
 	{

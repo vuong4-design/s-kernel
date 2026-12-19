@@ -1744,6 +1744,49 @@ static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unret
 }
 @end
 
+static_assert(sizeof(NmbP1596FormatHit)==72 && sizeof(NmbP1596FormatBatch)==296);
+static_assert(offsetof(NmbP1596FormatBatch,rows)==8);
+static constexpr unsigned p1596FormatCap=12;
+static std::atomic<unsigned> p1596FormatRows{0};
+static void p1596FormatRowsFor(const NmbP1596FormatBatch &batch, NBCommandBuffer *command) {
+ const auto id=prideIdentity(command);
+ const unsigned dispatch=command->encodedWork.dispatches;
+ const uint64_t when=nowUs();
+ uint64_t tid=0;(void)pthread_threadid_np(nullptr,&tid);
+ for(unsigned i=0;i<std::min(batch.len,4u);++i){
+  unsigned seen=p1596FormatRows.load(std::memory_order_relaxed);
+  do {if(seen>p1596FormatCap)return;}
+  while(!p1596FormatRows.compare_exchange_weak(seen,seen+1,std::memory_order_relaxed));
+  char row[512];
+  int n;
+  if(seen==p1596FormatCap){
+   n=snprintf(row,sizeof(row),"p1596-pride-format: v=1 event=budget pid=%d rows=%u",getpid(),seen);
+  }else{
+   const auto &r=batch.rows[i];
+   n=snprintf(row,sizeof(row),
+    "p1596-pride-format: v=1 event=refused pid=%d tid=%llu up_us=%llu q=%u c=%u dispatch=%u pipeline=%llu obs=%u lost=%u branch=%d stage=%d slot=%d access=%d texel=%d metal=%d metal_type=%d metal_usage=%d samples=%d vk_base=%d vk_view=%d vk_type=%d vk_usage=%d vk_flags=%d spv=%d alias=%d",
+    getpid(),(unsigned long long)tid,(unsigned long long)when,id.queue,id.id,dispatch,
+    (unsigned long long)r.pipeline,i+1,batch.lost,r.branch,r.stage,r.slot,r.access,r.texel,
+    r.metal_format,r.metal_type,r.metal_usage,r.samples,r.vk_base,r.vk_view,r.vk_type,
+    r.vk_usage,r.vk_flags,r.spv,r.alias);
+  }
+  if(n>0 && static_cast<size_t>(n)<sizeof(row) && native_bridge_metal_log_hook)native_bridge_metal_log_hook(row);
+ }
+}
+
+template<typename Plain,typename Traced,typename Finish>
+static void p1596FormatDispatch(NBCommandBuffer *command,Plain plain,Traced traced,Finish finish){
+ if(!prideTraceEnabled() || p1596FormatRows.load(std::memory_order_relaxed)>p1596FormatCap){
+  finish(plain());
+  return;
+ }
+ NmbP1596FormatBatch batch{};
+ const bool ok=traced(&batch);
+ // Consume the original thread-local error before calling any diagnostic logger.
+ finish(ok);
+ if(!ok && batch.len)p1596FormatRowsFor(batch,command);
+}
+
 @interface NBComputeEncoder : NBEncoder
 @end
 @implementation NBComputeEncoder
@@ -1770,7 +1813,10 @@ static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unret
  P141Scope p1543_dispatch(7);
  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
  const uint64_t s[3]={size.width,size.height,size.depth},g[3]={group.width,group.height,group.depth};
- [self check:nmb_compute_dispatch(self.handle,s,g,threads) what:"dispatch"];
+ p1596FormatDispatch(self.commandBuffer,
+   [&]{return nmb_compute_dispatch(self.handle,s,g,threads);},
+   [&](NmbP1596FormatBatch *out){return nmb_p1596_compute_dispatch_trace(self.handle,s,g,threads,out);},
+   [&](bool ok){[self check:ok what:"dispatch"];});
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
 - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
@@ -1796,7 +1842,11 @@ static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unret
  if(![self buffers:b])return;
  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
  const uint64_t group[3]={g.width,g.height,g.depth};
- [self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)b handle],o,group) what:"dispatchThreadgroupsWithIndirectBuffer"];
+ NmbBuffer *handle=[(NBBuffer *)b handle];
+ p1596FormatDispatch(self.commandBuffer,
+   [&]{return nmb_compute_dispatch_indirect(self.handle,handle,o,group);},
+   [&](NmbP1596FormatBatch *out){return nmb_p1596_compute_indirect_trace(self.handle,handle,o,group,out);},
+   [&](bool ok){[self check:ok what:"dispatchThreadgroupsWithIndirectBuffer"];});
 }
 @end
 
