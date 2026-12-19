@@ -1,0 +1,185 @@
+P1596: propagate checked cache maintenance failures to command-buffer consumers
+
+Keep the same range selection, fences and successful copy order. A failed flush
+uses the existing submit error cleanup without reaching vkQueueSubmit. A failed
+invalidate uses the native Completed/Error transition without decoding stale
+status words or copying stale bytes out. The original completion group, wait
+and retention behavior is untouched; use existing error_description/status ABI.
+
+--- a/crates/metal2vulkan-runtime/src/host_sync.rs
++++ b/crates/metal2vulkan-runtime/src/host_sync.rs
+@@ -58,13 +58,17 @@
+     *ALWAYS.get_or_init(|| std::env::var("METAL2VULKAN_HOST_SYNC").is_ok_and(|v| v == "always"))
+ }
+
+-/// Flush (`true`) or invalidate the spans that lie in memory the host does not see coherently,
+-/// each rounded out to whole atoms (placements there take whole atoms, so no neighbour's byte is
+-/// in one). A failure leaves the bytes as they were, which is what a driver that cannot flush
+-/// does; it is not the command buffer's.
++/// Preserve the legacy policy for other host-sync callers; command submission and completion
++/// explicitly use the checked path below.
+ pub(super) fn sync(device: &Device, spans: &[HostSpan], flush: bool) {
++    let _ = sync_checked(device, spans, flush);
++}
++
++/// Flush (`true`) or invalidate noncoherent spans, each rounded out to whole atoms
++/// (placements there take whole atoms, so no neighbour's byte is in one).
++pub(super) fn sync_checked(device: &Device, spans: &[HostSpan], flush: bool) -> Result<(), vk::Result> {
+     if spans.is_empty() {
+-        return;
++        return Ok(());
+     }
+     let shared = device.shared();
+     let ranges: Vec<vk::MappedMemoryRange<'static>> = {
+@@ -85,17 +89,31 @@
+             .collect()
+     };
+     if ranges.is_empty() {
+-        return;
++        return Ok(());
+     }
+     let raw = shared.vk();
+     // SAFETY: each range lies in mapped memory of the device's (a placement's, rounded to atoms
+     // it owns whole), which the caller holds.
+-    let _ = unsafe {
++    unsafe {
+         match flush {
+             true => raw.flush_mapped_memory_ranges(&ranges),
+             false => raw.invalidate_mapped_memory_ranges(&ranges),
+         }
+-    };
++    }
++}
++
++/// Carry a cache failure to the owning command before an action could consume stale bytes.
++pub(super) fn after_sync<T>(
++    sync: Result<(), vk::Result>,
++    phase: &'static str,
++    description: &mut Option<String>,
++    action: impl FnOnce() -> Result<T, vk::Result>,
++) -> Result<T, vk::Result> {
++    if let Err(error) = sync {
++        *description = Some(format!("host cache {phase} failed: VkResult {}", error.as_raw()));
++        return Err(error);
++    }
++    action()
+ }
+
+ /// The host wrote `buffer` (the runtime's own, written once before a command reads it): to the
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -1794,11 +1794,9 @@
+         self.state().error
+     }
+
+-    /// `error.localizedDescription`, where the driver relayed Metal's failure of the command
+-    /// buffer's work ([`CommandBufferError::Execution`], and the `PageFault` and `DeviceLost` it
+-    /// maps codes 3 and 11 to): Metal's description, as MoltenVK's message gave it after the
+-    /// code (`device/relay.rs`), empty where the message had none. `None` for every other
+-    /// failure, and before one.
++    /// `error.localizedDescription`: the description relayed by the driver when present
++    /// (`device/relay.rs`), or a checked host-cache failure for this command, including its phase
++    /// and raw Vulkan result. `None` for other failures and before one.
+     pub fn error_description(&self) -> Option<String> {
+         self.state().relayed_description.clone()
+     }
+@@ -2663,29 +2661,27 @@
+                 }
+                 (None, None) => result,
+             };
++            let result = result.and_then(|()| {
++                // Only decode the status words or copy noncoherent bytes after successful
++                // invalidation. A failed invalidate must not copy stale bytes to a caller.
++                let invalidated: Vec<crate::resource::ResourceKey> = state.ended.iter()
++                    .flat_map(|record| record.keys.iter().copied())
++                    .filter(|key| {
++                        state.host_written.contains(key) || !state.host_summarized.contains(key)
++                    })
++                    .collect();
++                let buffers = self.device.shared().owners.buffers(&invalidated);
++                let mut spans = state.uploads.host_spans();
++                spans.extend(crate::host_sync::all_spans(&buffers));
++                let sync = crate::host_sync::sync_checked(&self.device, &spans, false);
++                crate::host_sync::after_sync(sync, "invalidate", &mut state.relayed_description, || {
++                    crate::host_sync::copy_out(&buffers);
++                    Ok(())
++                })
++                .map_err(|error| CommandBufferError::Internal(super::error::VkResultCode(error.as_raw())))
++            });
+             match result {
+                 Ok(()) => {
+-                    // Scion: host-visible memory that is not coherent (`host_sync.rs`): what the
+-                    // device wrote comes to the host before anyone sees the completion, its status
+-                    // words first. The upload arena, and of the program buffers it uses those its
+-                    // tracked uses write and those it uses untracked, whole.
+-                    {
+-                        let state = &mut *state;
+-                        let invalidated: Vec<crate::resource::ResourceKey> = (state.ended.iter())
+-                            .flat_map(|record| record.keys.iter().copied())
+-                            .filter(|key| {
+-                                state.host_written.contains(key)
+-                                    || !state.host_summarized.contains(key)
+-                            })
+-                            .collect();
+-                        let buffers = self.device.shared().owners.buffers(&invalidated);
+-                        let mut spans = state.uploads.host_spans();
+-                        spans.extend(crate::host_sync::all_spans(&buffers));
+-                        crate::host_sync::sync(&self.device, &spans, false);
+-                        // Scion: what the GPU wrote of a no-copy buffer the device could not
+-                        // import goes back to the caller's bytes (`host_sync.rs`).
+-                        crate::host_sync::copy_out(&buffers);
+-                    }
+                     state.status = CommandBufferStatus::Completed;
+                     // The queue's timeline reached the last batch's value, and every batch ends
+                     // with a barrier to the host.
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -612,7 +612,7 @@
+         // goes to the device before the batch: its upload arena as written so far, and at its
+         // first batch every program buffer its commands use. What its tracked uses write, and
+         // which resources they name, is kept for the invalidate as it completes.
+-        {
++        let cache_sync = {
+             let state = &mut *state;
+             for recorded in &state.recorded[range.clone()] {
+                 state.host_written.extend(recorded.summary.written());
+@@ -629,8 +629,8 @@
+                 // that changed (`host_sync.rs`).
+                 spans.extend(crate::host_sync::copy_in(&used));
+             }
+-            crate::host_sync::sync(device, &spans, true);
+-        }
++            crate::host_sync::sync_checked(device, &spans, true)
++        };
+         // SAFETY: every command buffer is executable and submitted once; every wait is for a
+         // signal already submitted (the scheduler's order, and for a binary semaphore the
+         // caller's contract of `encode_wait_for_vk_semaphore`); every signal of a timeline is
+@@ -640,14 +640,22 @@
+         // transition is of a live image of the caller's in the layout it is in (its contract,
+         // `new_texture_with_vk_image`); the fence is unsignaled and in no pending submission;
+         // the `VkQueue` is used under its lock.
+-        let submitted = shared.submit_logged(queue, fence, &self.relayed, |vk_queue| unsafe {
+-            shared.counts.queue_submitted(buffers);
+-            raw.queue_submit(vk_queue, &submits, fence.unwrap_or(vk::Fence::null()))
+-        });
+-        exit_guard::called(Call::QueueSubmit);
++        let submitted = crate::host_sync::after_sync(
++            cache_sync,
++            "flush",
++            &mut state.relayed_description,
++            || {
++                let result = shared.submit_logged(queue, fence, &self.relayed, |vk_queue| unsafe {
++                    shared.counts.queue_submitted(buffers);
++                    raw.queue_submit(vk_queue, &submits, fence.unwrap_or(vk::Fence::null()))
++                });
++                exit_guard::called(Call::QueueSubmit);
++                result
++            },
++        );
+         if let Err(error) = submitted {
+             if let Some(fence) = fence {
+-                // SAFETY: the failed submission is not pending; inside the section. Released,
++                // SAFETY: no submission is pending for this fence; inside the section. Released,
+                 // not kept: Vulkan leaves a fence's state after a failed submission unsaid.
+                 unsafe { release::object(raw, fence) };
+             }

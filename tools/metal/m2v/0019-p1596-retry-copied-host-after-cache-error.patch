@@ -1,0 +1,68 @@
+P1596: retry copied host buffers after a checked cache maintenance error
+
+copy_in records per-chunk digests before Vulkan flush. A failed flush can
+leave only the runtime shadow updated; do not let that receipt skip the next
+staging pass. On failed invalidate the caller's copy likewise was not updated.
+Drop the affected copied buffers' digests only on failure; next copy-in stages
+the actual caller bytes according to the existing fresh-buffer policy.
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -2084,6 +2084,15 @@
+         self.0.copied.get().is_some()
+     }
+
++    /// Its caller and device copies are no longer known to agree. On the next use, a
++    /// fresh copy-in stages every caller chunk, without reusing digests set before a failed
++    /// maintenance call. Clearing the record never touches the caller's bytes.
++    pub(super) fn forget_host_copy_receipt(&self) {
++        if let Some(copied) = self.0.copied.get() {
++            lock(&copied.synced).clear();
++        }
++    }
++
+     /// Scion (`host_sync.rs`): copy the caller's bytes into the buffer's own memory where they
+     /// differ, 4 KiB at a time (`in_` true), or the buffer's into the caller's (false) where the
+     /// GPU changed them since they last agreed (`CopiedHost::synced`). The spans of its own memory
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -619,17 +619,24 @@
+                 state.host_summarized.extend(recorded.summary.keys());
+             }
+             let mut spans = state.uploads.host_spans();
++            let mut used = Vec::new();
+             if first_batch {
+                 let keys: std::collections::BTreeSet<crate::resource::ResourceKey> = (state.ended.iter())
+                     .flat_map(|record| record.keys.iter().copied())
+                     .collect();
+-                let used = shared.owners.buffers(&keys);
++                used = shared.owners.buffers(&keys);
+                 spans.extend(crate::host_sync::buffer_spans(&used));
+                 // Scion: a no-copy buffer the device could not import takes the caller's bytes
+                 // that changed (`host_sync.rs`).
+                 spans.extend(crate::host_sync::copy_in(&used));
+             }
+-            crate::host_sync::sync_checked(device, &spans, true)
++            let sync = crate::host_sync::sync_checked(device, &spans, true);
++            if sync.is_err() {
++                for buffer in &used {
++                    buffer.forget_host_copy_receipt();
++                }
++            }
++            sync
+         };
+         // SAFETY: every command buffer is executable and submitted once; every wait is for a
+         // signal already submitted (the scheduler's order, and for a binary semaphore the
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -2674,6 +2674,11 @@
+                 let mut spans = state.uploads.host_spans();
+                 spans.extend(crate::host_sync::all_spans(&buffers));
+                 let sync = crate::host_sync::sync_checked(&self.device, &spans, false);
++                if sync.is_err() {
++                    for buffer in &buffers {
++                        buffer.forget_host_copy_receipt();
++                    }
++                }
+                 crate::host_sync::after_sync(sync, "invalidate", &mut state.relayed_description, || {
+                     crate::host_sync::copy_out(&buffers);
+                     Ok(())

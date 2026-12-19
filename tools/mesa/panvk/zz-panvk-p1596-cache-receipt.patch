@@ -1,0 +1,65 @@
+P1596: report an imported host-cache ioctl failure in release PanVK
+
+Keep the successful range/driver path unchanged. The previous assert was
+removed in release builds and both Vulkan calls otherwise returned success.
+VK_ERROR_UNKNOWN is the Vulkan unexpected implementation-failure code; it
+does not trigger a device reset or rewrite the fd, ranges or memory policy.
+
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -50,7 +50,7 @@
+ /* Clean and invalidate the processors' lines of a range of such memory, by
+  * the kernel (hakios_drm_sync): what the host wrote goes out to memory for the
+  * GPU, and what the GPU wrote is read from memory, not from stale lines. */
+-static void
++static VkResult
+ panvk_memory_host_sync(struct panvk_device *device, uint32_t count,
+                        const VkMappedMemoryRange *ranges)
+ {
+@@ -64,11 +64,13 @@
+
+       VkDeviceSize size = vk_device_memory_range(&mem->vk, ranges[i].offset,
+                                                  ranges[i].size);
+-      ASSERTED int ret = hakios_drm_sync(device->kmod.dev->fd,
+-                                         pan_kmod_bo_handle(mem->bo),
+-                                         ranges[i].offset, size);
+-      assert(ret == 0);
+-   }
++      if (hakios_drm_sync(device->kmod.dev->fd,
++                          pan_kmod_bo_handle(mem->bo),
++                          ranges[i].offset, size) != 0)
++         return VK_ERROR_UNKNOWN;
++   }
++
++   return VK_SUCCESS;
+ }
+ #endif
+
+@@ -433,9 +435,10 @@
+ #ifdef __APPLE__
+    VK_FROM_HANDLE(panvk_device, device, _device);
+
+-   panvk_memory_host_sync(device, memoryRangeCount, pMemoryRanges);
+-#endif
+-   return VK_SUCCESS;
++   return panvk_memory_host_sync(device, memoryRangeCount, pMemoryRanges);
++#else
++   return VK_SUCCESS;
++#endif
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -445,9 +448,10 @@
+ #ifdef __APPLE__
+    VK_FROM_HANDLE(panvk_device, device, _device);
+
+-   panvk_memory_host_sync(device, memoryRangeCount, pMemoryRanges);
+-#endif
+-   return VK_SUCCESS;
++   return panvk_memory_host_sync(device, memoryRangeCount, pMemoryRanges);
++#else
++   return VK_SUCCESS;
++#endif
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
