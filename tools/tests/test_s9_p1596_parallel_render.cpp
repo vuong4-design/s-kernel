@@ -68,6 +68,7 @@ static void test_reverse_completion_and_single_pass() {
         [&]() {
             resetCalls++;
             activeStateTag = -1; // reset per-subencoder state
+            return true;
         },
         [&]() { endCalls++; },
         &err);
@@ -75,7 +76,7 @@ static void test_reverse_completion_and_single_pass() {
     assert(ok && err.empty());
     assert(beginCalls == 1);
     assert(endCalls == 1);
-    assert(resetCalls == 7);
+    assert(resetCalls == 8);
     assert(replayOrder.size() == 16);
     for (int i = 0; i < 8; ++i) {
         assert(replayOrder[static_cast<size_t>(i * 2)] == i * 10 + 1);
@@ -99,7 +100,7 @@ static void test_unended_subencoder_refuses_without_pass() {
             beginCalls++;
             return true;
         },
-        []() {},
+        []() {return true;},
         []() {},
         &err);
     assert(!ok);
@@ -123,7 +124,7 @@ static void test_post_end_and_failure_refusals() {
             beginCalls++;
             return true;
         },
-        []() {},
+        []() {return true;},
         []() {},
         &ferr));
     assert(beginCalls == 0);
@@ -135,17 +136,77 @@ static void test_post_end_and_failure_refusals() {
     assert(!coord.setColorStoreAction(0, 1, &e2));
     assert(!coord.setDepthStoreAction(1, &e2));
     assert(!coord.setStencilStoreAction(1, &e2));
-    assert(!coord.finalizeAndReplay([](const ParallelRenderCoordinator::StoreOverrides&) { return true; }, []() {}, []() {}, &e2));
+    assert(!coord.finalizeAndReplay([](const ParallelRenderCoordinator::StoreOverrides&) { return true; }, []() {return true;}, []() {}, &e2));
 
-    // Reject Unknown store action (0) and out-of-range color index.
+    // iPhoneOS16.5 MTLRenderPass.h: DontCare=0 is a concrete action; Unknown=4
+    // must be finalised by the caller, not recorded as an override.
     ParallelRenderCoordinator c2;
-    assert(!c2.setColorStoreAction(0, 0, &e2));
+    assert(!c2.setColorStoreAction(0, 4, &e2));
     assert(!c2.setColorStoreAction(8, 1, &e2));
-    assert(!c2.setDepthStoreAction(0, &e2));
-    assert(!c2.setStencilStoreAction(0, &e2));
+    assert(!c2.setDepthStoreAction(4, &e2));
+    assert(!c2.setStencilStoreAction(4, &e2));
+    assert(c2.setColorStoreAction(0, 0));
+    assert(c2.setDepthStoreAction(0));
+    assert(c2.setStencilStoreAction(0));
+    assert(c2.finalizeAndReplay([](const ParallelRenderCoordinator::StoreOverrides& overrides) {
+        return overrides.color[0] == 0 && overrides.depth == 0 && overrides.stencil == 0;
+    }, []() {return true;}, []() {}));
+}
+
+// This is the production coordinator seam: a single parent pass owns the
+// attachments and delegates child boundaries to the native reset entry point.
+static void test_distinct_state_and_single_resolve() {
+    ParallelRenderCoordinator coord;
+    auto a = coord.createSubPass();
+    auto b = coord.createSubPass();
+    enum { Always, Never };
+    int depth = Always, stencil = 0, buffer = 0, texture = 0, sampler = 0, pipeline = 0;
+    int clear = 0, resolve = 0, marks = 0, begins = 0;
+    assert(coord.record(a, [&] {
+        depth = Never; stencil = 3; buffer = 8; texture = 9; sampler = 7; pipeline = 2;
+        marks |= 1;
+    }));
+    assert(coord.record(b, [&] {
+        assert(depth == Always && stencil == 0 && buffer == 0 && texture == 0 && sampler == 0 && pipeline == 0);
+        assert(clear == 1 && marks == 1);
+        pipeline = 3;
+        marks |= 2;
+    }));
+    assert(coord.endSubPass(b));
+    assert(coord.endSubPass(a));
+    assert(coord.setColorStoreAction(0, 2)); // MTLStoreActionMultisampleResolve
+    assert(coord.setDepthStoreAction(0));    // MTLStoreActionDontCare
+    assert(coord.finalizeAndReplay(
+        [&](const ParallelRenderCoordinator::StoreOverrides& ov) {
+            ++clear;
+            assert(ov.color[0] == 2 && ov.depth == 0 && !ov.stencil.has_value());
+            return true;
+        },
+        [&] {++begins; depth = Always; stencil = buffer = texture = sampler = pipeline = 0; return true;},
+        [&] {assert(marks == 3); ++resolve;}
+    ));
+    assert(clear == 1 && resolve == 1 && begins == 2);
+}
+
+static void test_failed_native_reset_does_not_replay_child() {
+    ParallelRenderCoordinator coord;
+    auto a = coord.createSubPass(), b = coord.createSubPass();
+    int attempted = 0, closed = 0, records = 0;
+    assert(coord.record(a, [&] {++records;}));
+    assert(coord.record(b, [&] {++records;}));
+    assert(coord.endSubPass(a) && coord.endSubPass(b));
+    std::string err;
+    assert(!coord.finalizeAndReplay(
+        [](const ParallelRenderCoordinator::StoreOverrides&) {return true;},
+        [&] {return ++attempted == 1;},
+        [&] {++closed;}, &err));
+    assert(err.find("isolate native subencoder state") != std::string::npos);
+    assert(attempted == 2 && closed == 1 && records == 1);
 }
 
 int main() {
+    test_distinct_state_and_single_resolve();
+    test_failed_native_reset_does_not_replay_child();
     test_reverse_completion_and_single_pass();
     test_unended_subencoder_refuses_without_pass();
     test_post_end_and_failure_refusals();

@@ -1801,8 +1801,17 @@ static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unret
 @end
 
 @interface NBRenderEncoder : NBEncoder
+- (bool)beginParallelChild;
 @end
 @implementation NBRenderEncoder
+- (bool)beginParallelChild {
+ if(!nmb_render_begin_parallel_child(self.handle))return false;
+ // The frontend's three raster setters also keep a local composite state.
+ objc_setAssociatedObject(self,"cull",nil,OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(self,"winding",nil,OBJC_ASSOCIATION_RETAIN);
+ objc_setAssociatedObject(self,"fill",nil,OBJC_ASSOCIATION_RETAIN);
+ return true;
+}
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
@@ -1966,6 +1975,9 @@ static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unret
 @end
 
 
+static_assert(p1596::ParallelRenderCoordinator::kUnknownMetalStoreAction ==
+              static_cast<uint64_t>(MTLStoreActionUnknown),
+              "validate parallel render store-action ABI against Metal SDK");
 struct NBParallelReplaySlot { __strong NBRenderEncoder *native=nil; };
 @interface NBParallelSubRenderEncoder : NBObject {
 @public
@@ -2245,7 +2257,6 @@ struct NBParallelReplaySlot { __strong NBRenderEncoder *native=nil; };
 @public
  std::shared_ptr<p1596::ParallelRenderCoordinator> coordinator;
  std::shared_ptr<NBParallelReplaySlot> replaySlot;
- uint64_t passWidth,passHeight;
 }
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 @property(nonatomic,strong) MTLRenderPassDescriptor *passDescriptor;
@@ -2318,24 +2329,7 @@ struct NBParallelReplaySlot { __strong NBRenderEncoder *native=nil; };
    replaySlot->native=(NBRenderEncoder *)native;
    return true;
   },
-  [&](){
-   NBRenderEncoder *n=replaySlot->native;
-   if(!n)return;
-   // Reset Metal default per-subencoder dynamic render state before replaying the next subencoder.
-   [n setCullMode:MTLCullModeNone];
-   [n setFrontFacingWinding:MTLWindingClockwise];
-   [n setTriangleFillMode:MTLTriangleFillModeFill];
-   [n setDepthClipMode:MTLDepthClipModeClip];
-   [n setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
-   [n setLineWidth:1.0f];
-   [n setStencilFrontReferenceValue:0 backReferenceValue:0];
-   [n setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:0.0f];
-   [n setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
-   if(passWidth>0 && passHeight>0){
-    [n setViewport:(MTLViewport){0.0,0.0,(double)passWidth,(double)passHeight,0.0,1.0}];
-    [n setScissorRect:(MTLScissorRect){0,0,(NSUInteger)passWidth,(NSUInteger)passHeight}];
-   }
-  },
+   [&](){return [replaySlot->native beginParallelChild];},
   [&](){
    NBRenderEncoder *n=replaySlot->native;
    replaySlot->native=nil;
@@ -2644,12 +2638,9 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 - (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  if(self.committed){[self refuse:@"parallelRenderCommandEncoder after commit"];return nil;}
  if(!d){[self refuse:@"parallelRenderCommandEncoder missing descriptor"];return nil;}
- uint64_t width=d.renderTargetWidth,height=d.renderTargetHeight;
- auto checkTex=[&](id<MTLTexture> t)->bool {
+ auto checkTex=[](id<MTLTexture> t)->bool {
   if(!t)return true;
   if(![(id)t isKindOfClass:[NBTexture class]])return false;
-  if(!width)width=t.width;
-  if(!height)height=t.height;
   return true;
  };
  for(unsigned i=0;i<8;i++){
@@ -2666,8 +2657,6 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  NBParallelRenderEncoder *parallel=[NBParallelRenderEncoder new];
  parallel.commandBuffer=self;
  parallel.passDescriptor=[d copy];
- parallel->passWidth=width;
- parallel->passHeight=height;
  return parallel;
 }
 // PanVK (Mesa 25.0.7 pin) advertises sparseAddressSpaceSize=0 and no VK_QUEUE_SPARSE_BINDING_BIT;

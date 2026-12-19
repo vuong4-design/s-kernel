@@ -21,6 +21,8 @@ namespace p1596 {
 class ParallelRenderCoordinator {
 public:
     static constexpr size_t kMaxColorAttachments = 8;
+    // SDK ABI, checked against MTLStoreActionUnknown in the ObjC++ frontend.
+    static constexpr uint64_t kUnknownMetalStoreAction = 4;
     using Op = std::function<void()>;
 
     struct SubPass {
@@ -110,7 +112,7 @@ public:
             if (errorOut) *errorOut = "parallelRenderCommandEncoder: color attachment index out of range";
             return false;
         }
-        if (action == 0 /* MTLStoreActionUnknown */) {
+        if (action == kUnknownMetalStoreAction) {
             if (errorOut) *errorOut = "parallelRenderCommandEncoder: setColorStoreAction cannot set Unknown";
             return false;
         }
@@ -124,7 +126,7 @@ public:
             if (errorOut) *errorOut = "parallelRenderCommandEncoder: setDepthStoreAction after endEncoding";
             return false;
         }
-        if (action == 0 /* MTLStoreActionUnknown */) {
+        if (action == kUnknownMetalStoreAction) {
             if (errorOut) *errorOut = "parallelRenderCommandEncoder: setDepthStoreAction cannot set Unknown";
             return false;
         }
@@ -138,7 +140,7 @@ public:
             if (errorOut) *errorOut = "parallelRenderCommandEncoder: setStencilStoreAction after endEncoding";
             return false;
         }
-        if (action == 0 /* MTLStoreActionUnknown */) {
+        if (action == kUnknownMetalStoreAction) {
             if (errorOut) *errorOut = "parallelRenderCommandEncoder: setStencilStoreAction cannot set Unknown";
             return false;
         }
@@ -163,7 +165,7 @@ public:
     // and close that single native pass.
     bool finalizeAndReplay(
         const std::function<bool(const StoreOverrides&)>& beginSinglePass,
-        const std::function<void()>& resetSubEncoderState,
+        const std::function<bool()>& resetSubEncoderState,
         const std::function<void()>& endSinglePass,
         std::string* errorOut = nullptr) {
         std::vector<std::shared_ptr<SubPass>> snapshot;
@@ -211,12 +213,14 @@ public:
             return false;
         }
 
-        for (size_t i = 0; i < snapshot.size(); ++i) {
-            if (i > 0 && resetSubEncoderState) {
-                resetSubEncoderState();
+        for (const auto& sub : snapshot) {
+            if (!resetSubEncoderState || !resetSubEncoderState()) {
+                if (endSinglePass) endSinglePass();
+                if (errorOut) *errorOut = "parallelRenderCommandEncoder: failed to isolate native subencoder state";
+                return false;
             }
-            std::lock_guard<std::mutex> slock(snapshot[i]->mu);
-            for (const auto& op : snapshot[i]->ops) {
+            std::lock_guard<std::mutex> slock(sub->mu);
+            for (const auto& op : sub->ops) {
                 op();
             }
         }

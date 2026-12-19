@@ -1,0 +1,113 @@
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1090,6 +1090,9 @@
+     /// What `use_resource(s)` and `use_heap(s)` made resident, each in its render stages
+     /// (`render/arguments.rs`).
+     residency: Residency,
++    // Only present for a flattened Metal parallel pass: each child starts with the
++    // inherited residency, while the command buffer still receives the union.
++    parallel_residency: Option<(Residency, Residency)>,
+     /// The executions of render commands, in encoding order, left to record with the pass
+     /// (`render/executions.rs`).
+     executions: Vec<RenderExecution>,
+@@ -1445,6 +1448,7 @@
+                 Some(residency) => residency,
+                 None => self.inherited_residency(true),
+             },
++            parallel_residency: None,
+             executions: Vec::new(),
+             pending: Vec::new(),
+             draw_calls: 0,
+@@ -1613,6 +1617,42 @@
+ ];
+
+ impl RenderCommandEncoder {
++    /// Start replaying the next independent Metal child in this same pass. Preserve
++    /// attachments, emitted work, ownership, and hazards. Only reset encoder-local
++    /// drawing state and end any active visibility query without losing its result.
++    #[doc(hidden)]
++    pub fn begin_parallel_child(&mut self) -> Result<(), Error> {
++        if self.visibility.active() {
++            self.set_visibility_result_mode(VisibilityResultMode::Disabled, 0)?;
++        }
++        self.log(|_| RenderCall::ParallelChild);
++        match &mut self.parallel_residency {
++            Some((base, all)) => {
++                all.join_encoder(&self.residency, false);
++                self.residency = base.clone();
++            }
++            None => self.parallel_residency = Some((self.residency.clone(), Residency::default())),
++        }
++        let extent = self.rate_map.as_ref().map_or(self.layout.extent, RateMappedPass::area);
++        self.state = EncoderState::metal_defaults(extent);
++        self.pipeline = None;
++        self.routed = None;
++        self.vertex = ArgumentTable::default();
++        self.fragment = ArgumentTable::default();
++        self.object = ArgumentTable::default();
++        self.mesh = ArgumentTable::default();
++        self.tile = ArgumentTable::default();
++        self.factors = Factors::default();
++        self.amplification = Amplification::default();
++        // Binding memoizers may key on a table's mutation counter. The new
++        // tables must not alias the prior child's cached descriptors.
++        self.live = Arc::default();
++        self.quiet_bound_values = None;
++        self.bind_memo = binding::BindMemo::default();
++        self.current.bound = Bound::default();
++        Ok(())
++    }
++
+     /// `setRenderPipelineState:`. Refused (`Invalid`, measured: Metal's validation stops the
+     /// call): a color pixel format other than the pass's, as `DrawProblem::AttachmentFormat`
+     /// says (plain Metal stores each place of the state's per-sample record into the pass's
+@@ -3134,6 +3174,7 @@
+             inputs_read,
+             rewrites_unused_bits,
+             residency,
++            parallel_residency,
+             extended,
+             reload_at,
+             log,
+@@ -4286,6 +4327,13 @@
+         // What it made resident joins its command buffer's (`residency.rs`), and is its own
+         // (`CommandBuffer::ended_encoders`).
+         let log = log.filter(|_| captured.is_none());
++        let residency = match parallel_residency {
++            Some((_, mut all)) => {
++                all.join_encoder(&residency, false);
++                all
++            }
++            None => residency,
++        };
+         Ok((core, residency, log))
+     }
+
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -2056,6 +2056,7 @@
+                 .arguments()
+                 .with_buffer(storage.tile_memory),
+             residency: residency.clone(),
++            parallel_residency: None,
+             executions: Vec::new(),
+             pending: Vec::new(),
+             draw_calls: 0,
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -89,6 +89,7 @@
+ /// One public call of a render encoder, its arguments owned (the method of each variant's name;
+ /// a per-stage method's with its [`Table`]).
+ pub(crate) enum RenderCall {
++    ParallelChild,
+     PipelineState(RenderPipelineState),
+     Buffer(Table, Option<Buffer>, u64, u32),
+     Buffers(Table, Span, Span, u32),
+@@ -317,6 +318,7 @@
+     use RenderCall as C;
+     use Table as T;
+     match call {
++        C::ParallelChild => encoder.begin_parallel_child(),
+         C::PipelineState(state) => encoder.set_render_pipeline_state(state),
+         C::Buffer(table, buffer, offset, index) => {
+             let buffer = buffer.as_ref();

@@ -274,6 +274,8 @@ bool nmb_compute_set_pipeline(NmbEncoder *, NmbComputePipeline *);
 bool nmb_compute_set_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t index);
 bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);
 
+/* Reset draw state before replaying a child; does not start/end/clear the pass. */
+bool nmb_render_begin_parallel_child(NmbEncoder *);
 bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);
 bool nmb_render_set_depth_stencil(NmbEncoder *, NmbDepthStencil *);
 bool nmb_render_set_viewport(NmbEncoder *, const double viewport[6]);

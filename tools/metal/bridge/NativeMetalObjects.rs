@@ -2154,6 +2154,14 @@ pub extern "C" fn nmb_compute_dispatch(encoder: *mut NmbEncoder, size: *const u6
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_begin_parallel_child(encoder: *mut NmbEncoder) -> bool {
+    guard(false, || {
+        render(encoder)?.begin_parallel_child().map_err(e("parallel child state"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_pipeline(encoder: *mut NmbEncoder, pipeline: *mut NmbRenderPipeline) -> bool {
     guard(false, || {
         render(encoder)?.set_render_pipeline_state(&get(pipeline)?.0).map_err(e("render pipeline"))?;
