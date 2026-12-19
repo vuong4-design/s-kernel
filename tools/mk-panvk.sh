@@ -27,6 +27,25 @@
 # glslang is not needed (PanVK's meta shaders are NIR built in C). JOBS (default 4) for ninja.
 set -e
 shopt -s nullglob
+panvk_stage=init
+panvk_download_tmp=
+panvk_phase() {
+	panvk_stage=$1
+	printf '[panvk] phase=%s\n' "$panvk_stage"
+}
+panvk_exit() {
+	local code=$1
+	trap - EXIT
+	if [ -n "$panvk_download_tmp" ]; then
+		rm -f -- "$panvk_download_tmp" || true
+	fi
+	if [ "$code" -ne 0 ]; then
+		printf '[panvk] failed phase=%s status=%s\n' "$panvk_stage" "$code" >&2
+	fi
+	exit "$code"
+}
+trap 'panvk_exit "$?"' EXIT
+panvk_phase environment
 VERSION=25.0.7
 SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -36,39 +55,54 @@ SDK=$THEOS/sdks/iPhoneOS16.5.sdk
 CC=$ROOT/xnu-deps/host/bin/xnu-clang
 TARGET=${1:-ios}
 case $TARGET in ios|mac) ;; *) echo "usage: $0 [ios|mac]" >&2; exit 2;; esac
+panvk_phase build-directory
 mkdir -p "$B/out/mac"
 cd "$B"
 
+panvk_phase source-patch-set
 PATCHLIST=("$ROOT"/tools/mesa/*.patch "$ROOT"/tools/mesa/panvk/*.patch)
 PATCHES=$(cat "${PATCHLIST[@]}" | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$PATCHES" ]; then
 	if [ ! -f mesa-$VERSION.tar.xz ]; then
 		# the tarball mk-mesa.sh already fetched, if it is there
 		if [ -f "$ROOT/xnu-deps/build/mesa/mesa-$VERSION.tar.xz" ]; then
+			panvk_phase mesa-cache-copy
 			cp "$ROOT/xnu-deps/build/mesa/mesa-$VERSION.tar.xz" .
 		else
-			curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+			panvk_phase mesa-download
+			panvk_download_tmp=$(mktemp "mesa-$VERSION.tar.xz.part.XXXXXX")
+			curl --silent --show-error --location --fail --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 240 --retry 2 --retry-delay 2 --retry-max-time 90 -o "$panvk_download_tmp" "https://archive.mesa3d.org/mesa-$VERSION.tar.xz"
+			panvk_phase mesa-integrity
+			echo "$SHA256  $panvk_download_tmp" | sha256sum -c --quiet
+			mv -- "$panvk_download_tmp" "mesa-$VERSION.tar.xz"
+			panvk_download_tmp=
 		fi
 	fi
+	panvk_phase mesa-integrity
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
+	panvk_phase mesa-extract
 	rm -rf mesa-$VERSION build build-mac
 	tar xJf mesa-$VERSION.tar.xz
+	panvk_phase mesa-patch
 	for p in "${PATCHLIST[@]}"; do
 		patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$p"
 	done
 	echo "$PATCHES" > mesa-$VERSION/.hakios-patches
 fi
+panvk_phase shim-staging
 rm -rf mesa-$VERSION/src/hakios-drm
 cp -r "$ROOT/tools/mesa/hakios-drm" mesa-$VERSION/src/hakios-drm
 # the AIR frontend is not built here, but tools/mesa/air-frontend.patch's meson names its directory
 rm -rf mesa-$VERSION/src/compiler/air
 cp -r "$ROOT/tools/mesa/air" mesa-$VERSION/src/compiler/air
+panvk_phase python-dependencies
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging
 fi
 export PATH=$B/venv/bin:$PATH
 
+panvk_phase toolchain-config
 cat > cross.ini <<INI
 [binaries]
 c = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK']
@@ -95,18 +129,23 @@ OPTIONS=(--wrap-mode=nofallback --prefix=/redwood --libdir=lib --buildtype=relea
 	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled -Dvalgrind=disabled
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled
 	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dvulkan-layers= -Dperfetto=false)
+panvk_phase stock-meson
 if [ "$TARGET" = ios ]; then
 	BUILD=build OUT=out SMOKE_CC=("$CC" -arch arm64 -isysroot "$SDK")
-	[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross.ini "${OPTIONS[@]}" > meson-setup.log
+	[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross.ini "${OPTIONS[@]}" > meson-setup.log 2>&1
 else
 	BUILD=build-mac OUT=out/mac SMOKE_CC=(cc)
-	[ -f $BUILD/build.ninja ] || CC=cc CXX=c++ meson setup $BUILD mesa-$VERSION "${OPTIONS[@]}" > meson-setup-mac.log
+	[ -f $BUILD/build.ninja ] || CC=cc CXX=c++ meson setup $BUILD mesa-$VERSION "${OPTIONS[@]}" > meson-setup-mac.log 2>&1
 fi
-ninja -j "${JOBS:-4}" -C $BUILD src/panfrost/vulkan/libvulkan_panfrost.dylib > ninja-$TARGET.log
+panvk_phase stock-ninja
+ninja -j "${JOBS:-4}" -C $BUILD src/panfrost/vulkan/libvulkan_panfrost.dylib > ninja-$TARGET.log 2>&1
 
+panvk_phase stock-strip
 llvm-strip -x -o $OUT/libvulkan_panfrost.dylib $BUILD/src/panfrost/vulkan/libvulkan_panfrost.dylib
-install_name_tool -id /redwood/lib/libvulkan_panfrost.dylib $OUT/libvulkan_panfrost.dylib 2>/dev/null
-[ "$TARGET" = mac ] && install_name_tool -id @rpath/libvulkan_panfrost.dylib $OUT/libvulkan_panfrost.dylib 2>/dev/null
+panvk_phase stock-install-name
+install_name_tool -id /redwood/lib/libvulkan_panfrost.dylib $OUT/libvulkan_panfrost.dylib
+[ "$TARGET" = mac ] && install_name_tool -id @rpath/libvulkan_panfrost.dylib $OUT/libvulkan_panfrost.dylib
+panvk_phase stock-link-check
 nm -gU $OUT/libvulkan_panfrost.dylib | awk '{ print substr($3, 2) }' | sort > $OUT/exported.txt
 if [ "$TARGET" = ios ]; then
     grep -qx hakios_p1580_meta_observer "$OUT/exported.txt" || { echo 'P1580 stock meta observer export missing' >&2; exit 1; }
@@ -126,19 +165,24 @@ nm -m $OUT/libvulkan_panfrost.dylib | grep -c 'dynamically looked up' > $OUT/wea
 
 # the smoke test: instance, the Mali, a device, a buffer and an image, a clear, a copy, a timeline
 # semaphore, a compute dispatch; every step says what it got (tools/vk/vk_smoke.c)
+panvk_phase stock-smoke-link
 "${SMOKE_CC[@]}" -O2 -Wall -I mesa-$VERSION/include -o $OUT/vk_smoke "$ROOT/tools/vk/vk_smoke.c" \
 	$OUT/libvulkan_panfrost.dylib -Wl,-rpath,@executable_path
 # P12751 reference link first, then a separate source/build tree. Never
 # change the stock generated tables or silently fall back after a failed gate.
 if [ "$TARGET" = ios ] && [ "${P12751_DUAL:-0}" = 1 ]; then
+    panvk_phase opt-prepare
     OPTSRC=mesa-$VERSION-p12751
     OPTBUILD=build-p12751
     # A clean opt tree avoids stale generated code / a previously patched source.
     rm -rf "$OPTSRC" "$OPTBUILD"
     cp -a "mesa-$VERSION" "$OPTSRC"
     node "$ROOT/tools/p12751-panvk-null.js" prepare "$OUT/libvulkan_panfrost.dylib" "$BUILD" "$OPTSRC" "$OUT/p12751-null-plan.json"
-    meson setup "$OPTBUILD" "$OPTSRC" --cross-file cross.ini "${OPTIONS[@]}" > meson-setup-p12751.log
-    ninja -j "${JOBS:-4}" -C "$OPTBUILD" src/panfrost/vulkan/libvulkan_panfrost.dylib > ninja-p12751.log
+    panvk_phase opt-meson
+    meson setup "$OPTBUILD" "$OPTSRC" --cross-file cross.ini "${OPTIONS[@]}" > meson-setup-p12751.log 2>&1
+    panvk_phase opt-ninja
+    ninja -j "${JOBS:-4}" -C "$OPTBUILD" src/panfrost/vulkan/libvulkan_panfrost.dylib > ninja-p12751.log 2>&1
+    panvk_phase opt-link-check
     llvm-strip -x -o "$OUT/libvulkan_panfrost_opt.dylib" "$OPTBUILD/src/panfrost/vulkan/libvulkan_panfrost.dylib"
     install_name_tool -id /redwood/lib/libvulkan_panfrost_opt.dylib "$OUT/libvulkan_panfrost_opt.dylib"
     nm -gU "$OUT/libvulkan_panfrost_opt.dylib" | awk '{ print substr($3, 2) }' > "$OUT/p1580-opt-exports.txt"
@@ -150,9 +194,11 @@ if [ "$TARGET" = ios ] && [ "${P12751_DUAL:-0}" = 1 ]; then
     if grep -q 'flat-namespace' "$OUT/p12751-opt-bind.txt"; then
         echo 'P12751 unexpected flat namespace bind in optimized driver' >&2; exit 1
     fi
+    panvk_phase opt-smoke-link
     "${SMOKE_CC[@]}" -O2 -Wall -I mesa-$VERSION/include -o "$OUT/vk_smoke_opt" "$ROOT/tools/vk/vk_smoke.c" \
         "$OUT/libvulkan_panfrost_opt.dylib" -Wl,-rpath,@executable_path
 fi
+panvk_phase output-proof
 # P1574: exact patched stock and optimized source and output identities.
 # No vendor guess from the GPU name. Both packaged ICDs must agree.
 if [ "$TARGET" = ios ] && [ "${P12751_DUAL:-0}" = 1 ]; then
