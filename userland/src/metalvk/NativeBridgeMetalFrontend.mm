@@ -42,6 +42,7 @@
 #include "p12751_layout_abi.h"
 #include "p1564_init.h"
 #include "p1596_command_order.h"
+#include "p1596_storage_observation.h"
 #include "s9_bootarg_flag.h"
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -754,6 +755,7 @@ static void waitForResource(id resource);
 @property(nonatomic) NmbBuffer *handle;
 @property(nonatomic) MTLResourceOptions options;
 @property(nonatomic) void *wrapped;
+@property(nonatomic) uint32_t s9SurfaceIdentity; // only for an import that actually retains an IOSurface
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) NSUInteger heapOffset;
 @end
@@ -899,6 +901,7 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  // (the import holds the surface until its release runs, after the last buffer and command buffer over it: the watch's context)
  nmb_buffer_watch_surface(handle,surfaceSeed,surfaceWritten,(void *)surface);
  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
+ buffer.s9SurfaceIdentity=(uint32_t)value.identity;
  if(key) {
   // Bound metadata without retaining old frames. Evicting an association is
   // harmless: its owners still retain the actual import until their own end.
@@ -1517,6 +1520,8 @@ using NBCommandOrder=p1596::CommandOrder;
 @interface NBCommandBuffer : NBObject {
 @public
  NBCommandOrder::Handle orderTicket;
+ p1596::SurfaceDependencies surfaceDependencies;
+ p1596::HostProgress hostProgress;
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
  uint32_t createCpu,createTid,commitCpu,commitTid;
@@ -1544,7 +1549,7 @@ using NBCommandOrder=p1596::CommandOrder;
 @property(nonatomic) BOOL schedulingDelivered;
 @property(atomic,strong) dispatch_queue_t deliveringCompletionQueue;
 - (void)submitReserved;
-- (void)refuseSubmission;
+- (void)refuseSubmission:(BOOL)neverAttempted;
 - (BOOL)waitForNativeCompletion;
 - (void)refuse:(NSString *)what;
 @end
@@ -1568,15 +1573,27 @@ struct NBCommandCallback {
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 @end
+static uint32_t surfaceIdentityOf(id resource) {
+ if([resource isKindOfClass:[NBBuffer class]])return [(NBBuffer *)resource s9SurfaceIdentity];
+ if([resource isKindOfClass:[NBTexture class]]){
+  NBTexture *texture=(NBTexture *)resource;
+  return texture.surface?IOSurfaceGetID(texture.surface):texture.buffer.s9SurfaceIdentity;
+ }
+ return 0;
+}
 static bool resourceDependsOn(id resource,NBCommandBuffer *commandBuffer) {
  int dependency=-1;
  if([resource isKindOfClass:[NBBuffer class]])dependency=nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle]);
  else if([resource isKindOfClass:[NBTexture class]])dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle]);
  gResourceChecks++;
- // The pinned runtime includes exact storage aliases for ended encoders.
- // Unknown still waits. Re-audit before exposing indirect encoders.
- if(dependency==0)gResourceSkipped++;
- return dependency!=0;
+ // Runtime handles shared object, heap and overlapping host addresses.
+ // Separate CPU mappings of the same retained IOSurface can have neither;
+ // use a positive ID match only. Unknown still waits, and a miss here never
+ // overrides the native verdict or expands coverage to indirect encoders.
+ const bool overlaps=dependency!=0 ||
+   commandBuffer->surfaceDependencies.supplements(dependency,surfaceIdentityOf(resource));
+ if(!overlaps)gResourceSkipped++;
+ return overlaps;
 }
 static NSArray<NBCommandBuffer *> *resourceDependencies(id resource) {
  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
@@ -1604,9 +1621,10 @@ static void presentWhenReady(id drawable,void (^forward)(void)) {
  NSArray<NBCommandBuffer *> *dependencies=resourceDependencies(texture);
  void (^ready)(void)=^{
   for(NBCommandBuffer *commandBuffer in dependencies){
-   if(![commandBuffer waitForNativeCompletion]){
+   if(![commandBuffer waitForNativeCompletion] ||
+      !p1596::HostProgress::noKnownBadDependency(commandBuffer->hostProgress.hostPath())){
     gTimeResourceWait.add(began);
-    NBLOG(@"native-metal: drawable present withheld: dependency completion not observed");
+    NBLOG(@"native-metal: drawable present withheld: dependency refused or faulted");
     return;
    }
   }
@@ -2291,6 +2309,9 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 - (void)finish {
  if(_s9UserDictionary) s9P11Trace("command-finish",self,_handle,_s9UserDictionary,false);
  flushSurfaces(_surfaces);
+ // This marks a returned maintenance path, not a checked cache receipt or
+ // publication by the app. In particular a native Error cannot imply copy-back.
+ hostProgress.recordMaintenanceReturn();
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  prideCommand("owners_release",PrideBucket::Progress,self,1,self.failedLocally?1:0);
@@ -2307,6 +2328,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  void (^run)(void)=^{
   NBCommandCallback scope(self,queue);
   self->_queue->order->withCallback([&]{for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);});
+  self->hostProgress.recordAppHandlersReturned();
   dispatch_group_leave(self->_handlers);
   self.deliveringCompletionQueue=nil;
  };
@@ -2336,31 +2358,45 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
    encodedWork.draws,(unsigned long long)(encodedWork.pixels>>10),encodedWork.dispatches,encodedWork.blits);
  if(self.commitIndex==1 || self.commitIndex==100 || self.commitIndex%1000==0)sayTally(self.commitIndex);
  p141_report();
+ // Retained ObjC owners cover named imports and texture views. Freeze positive
+ // identities while the one encoding thread is finished and before readers can
+ // see this command. The native overlap ABI is still needed for all other cases.
+ for(id resource in _resourceOwners)surfaceDependencies.add(surfaceIdentityOf(resource));
+ for(id texture in _surfaces)surfaceDependencies.add(surfaceIdentityOf(texture));
+ surfaceDependencies.freeze();
  @synchronized(gInFlight){[gInFlight addObject:self];}
  // Only ready head work submits inline as before. A later commit returns
  // without calling Vulkan or waiting for an uncommitted reservation.
  if(!_queue->order->commit(orderTicket,[self](const NBCommandOrder::Handle&){[self submitReserved];},true)){
   [self refuse:@"queue reservation refused"];
-  [self refuseSubmission];
+  [self refuseSubmission:YES];
  }
 }
 - (void)submitReserved {
+ BOOL attempted=NO;
  if(!self.encodeFailure) {
   P141Scope p141_measure(3);
   flushSurfaces(_surfaces);
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
-     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+     nmb_command_buffer_on_scheduled(_handle,scheduled,context)) {
+   attempted=YES;
+   if(nmb_command_buffer_commit(_handle)){
     _queue->order->publishHandoff(orderTicket,true);
     prideCommand("submit_return",PrideBucket::Progress,self);[self fireEarly];return;
    }
+  }
   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
  }
- [self refuseSubmission];
+ [self refuseSubmission:!attempted];
 }
-- (void)refuseSubmission {
+- (void)refuseSubmission:(BOOL)neverAttempted {
+ // Only skip the dependency on positive evidence that native commit was
+ // never called. A false bridge return can also represent a native panic.
+ hostProgress.recordNativeOutcome(neverAttempted?p1596::NativeOutcome::NeverSubmitted:p1596::NativeOutcome::Error);
+ hostProgress.recordMaintenanceReturn();
  self.failedLocally=YES;gCommitFailures++;
  if(_queue->order->publishHandoff(orderTicket,false))
   _queue->order->complete(orderTicket,false);
@@ -2433,6 +2469,7 @@ static void completed(void *context) {
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
  const bool success=commandBuffer.status==MTLCommandBufferStatusCompleted;
+ commandBuffer->hostProgress.recordNativeOutcome(success?p1596::NativeOutcome::Completed:p1596::NativeOutcome::Error);
  commandBuffer.queue->order->complete(commandBuffer->orderTicket,success);
  {
   const uint64_t took=nowUs()-commandBuffer.committedUs;
