@@ -47,6 +47,7 @@ gpu/mali bsd/dev/hakios.p1572_batch.h
 gpu/mali bsd/dev/hakios.mali_lab_policy.h
 gpu/mali bsd/dev/hakios.p122_diag.h
 gpu/mali bsd/dev/hakios.mali_lab.h
+gpu/mali bsd/dev/hakios.p1596_gpu_shadow.h
 gpu/mali bsd/dev/hakios.p7_gpu_lab.h
 gpu/mali bsd/dev/hakios.p5_lab.h
 gpu/mali iokit/Kernel/hakios.mali.cpp
@@ -148,6 +149,7 @@ core     bsd/dev/hakios.exec.c
 soc/exynos bsd/dev/hakios.exynos_hsi2c.c
 soc/exynos bsd/dev/hakios.exynos_spi.c
 soc/exynos bsd/dev/hakios.exynos_acpm.c
+soc/exynos bsd/dev/hakios.p1596_mif_switch_v2.h
 soc/exynos bsd/dev/hakios.p127545_cmu.h
 soc/exynos bsd/dev/hakios.p127545_disp.h
 soc/exynos bsd/dev/hakios.p1540_disp_trace.h
