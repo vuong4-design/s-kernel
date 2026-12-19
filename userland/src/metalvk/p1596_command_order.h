@@ -1,5 +1,4 @@
-/* Local staged candidate: per-queue reservation and observable adapter phases.
- * Portable fixture layer only; not linked to the Objective-C bridge yet.
+/* Per-queue reservation and backend handoff. No Objective-C types here.
  * Does not reserve global Vulkan resources or inspect presentation contents.
  */
 #ifndef HAKIOS_P1596_COMMAND_ORDER_H
@@ -16,8 +15,8 @@
 namespace p1596 {
 class CommandOrder : public std::enable_shared_from_this<CommandOrder> {
 public:
-    enum class State { New, Enqueued, Committed, Scheduled, Completed, Error, Abandoned };
-    enum class Wait { Scheduled, Completed };
+    enum class State { New, Enqueued, Preparing, Committed, Scheduled, Completed, Error, Abandoned };
+    enum class Wait { Handoff, Scheduled, Completed };
     enum class WaitResult { Observed, Failed, NotCommitted, InOwnCallback };
     using Task=std::function<void()>;
     // Executor contract: queue the callable and return promptly, never call it
@@ -34,7 +33,8 @@ public:
         Submit submit;
         std::vector<Task> scheduleHandlers;
         std::vector<std::pair<bool,Task>> completionHandlers;
-        bool handed=false, scheduled=false, terminal=false, success=false;
+        bool handed=false, handoffSettled=false, handoffAccepted=false;
+        bool scheduled=false, terminal=false, success=false;
         bool scheduleSettled=false, completionSettled=false, callbacksRunning=false;
     };
     static std::shared_ptr<CommandOrder> make(Post post) {
@@ -78,18 +78,69 @@ public:
         signalDrain(kick);
         return true;
     }
-    bool commit(const Handle& x,Submit submit) {
-        bool kick=false;
+    // Freeze a buffer and (if implicit) reserve its slot before publishing it
+    // into the frontend's in-flight set. Waiters may arrive while it prepares.
+    bool prepare(const Handle& x) {
+        std::lock_guard<std::mutex> lock(lock_);
+        if(!valid(x)||(x->state!=State::New&&x->state!=State::Enqueued))return false;
+        if(x->state==State::New)pending_.push_back(x);
+        x->state=State::Preparing;
+        return true;
+    }
+    bool commit(const Handle& x,Submit submit,bool preserveInline=false) {
+        bool kick=false, inlineHead=false;
         {
             std::lock_guard<std::mutex> lock(lock_);
-            if(!valid(x)||!submit||(x->state!=State::New&&x->state!=State::Enqueued))return false;
+            if(!valid(x)||!submit||
+               (x->state!=State::New&&x->state!=State::Enqueued&&x->state!=State::Preparing))return false;
             if(x->state==State::New)pending_.push_back(x);
             x->state=State::Committed;
             x->submit=std::move(submit);
             kick=kickLocked();
+            inlineHead=kick&&preserveInline&&pending_.front()==x;
         }
-        signalDrain(kick);
+        if(inlineHead)drainInline(x);
+        else signalDrain(kick);
         return true;
+    }
+    // Cancel a readied frontend's failed registration before native handoff.
+    // Wake its waiters and unblock later reservations without faking execution.
+    bool refusePrepared(const Handle& x) {
+        bool kick=false,callbacks=false;
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            if(!valid(x)||x->state!=State::Preparing)return false;
+            const auto i=std::find(pending_.begin(),pending_.end(),x);
+            if(i==pending_.end())return false;
+            pending_.erase(i);
+            x->handoffSettled=true;
+            x->handoffAccepted=false;
+            x->terminal=true;
+            x->state=State::Error;
+            callbacks=claimCallbacksLocked(x);
+            kick=kickLocked();
+        }
+        cv_.notify_all();
+        signalDrain(kick);
+        if(callbacks)deliver(x);
+        return true;
+    }
+    // This is a native handoff acknowledgement, not GPU scheduling/completion.
+    bool publishHandoff(const Handle& x,bool accepted) {
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            if(!valid(x)||!x->handed||x->handoffSettled)return false;
+            x->handoffAccepted=accepted;
+            x->handoffSettled=true;
+        }
+        cv_.notify_all();
+        return true;
+    }
+    // Production delivery already handles ObjC retention and callback routing;
+    // this scope supplies only the reentry guard for a pending native handoff.
+    template <class F> void withCallback(F&& f) {
+        CallbackFrame activity(this);
+        std::forward<F>(f)();
     }
     bool scheduled(const Handle& x) {
         bool kick=false;
@@ -120,11 +171,14 @@ public:
         std::unique_lock<std::mutex> lock(lock_);
         if(!valid(x)||x->state==State::New||x->state==State::Enqueued||x->state==State::Abandoned)
             return WaitResult::NotCommitted;
-        auto ready=[&]{return target==Wait::Scheduled?
+        auto ready=[&]{
+            if(target==Wait::Handoff)return x->handoffSettled;
+            return target==Wait::Scheduled?
             (x->scheduleSettled||x->completionSettled):x->completionSettled;};
         if(!ready())for(auto cur=activeCallback_;cur;cur=cur->previous)if(cur->owner==this)
             return WaitResult::InOwnCallback;
         cv_.wait(lock,ready);
+        if(target==Wait::Handoff)return x->handoffAccepted?WaitResult::Observed:WaitResult::Failed;
         return target==Wait::Scheduled?
             (x->scheduleSettled?WaitResult::Observed:WaitResult::Failed):
             (x->success?WaitResult::Observed:WaitResult::Failed);
@@ -149,13 +203,34 @@ private:
     void signalDrain(bool kick) {
         if(kick)post_([self=shared_from_this()]{self->drain();});
     }
+    void drainInline(const Handle& x) {
+        // commit() claimed the sole drain before dropping the mutex; an accepted
+        // commit cannot be abandoned now and no other drain can take the head.
+        Submit call;
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            pending_.pop_front();
+            x->handed=true;
+            call=std::move(x->submit);
+        }
+        call(x);
+        // Don't make the synchronous caller drain work that other callers
+        // enqueued meanwhile. They have already returned; wake an executor.
+        bool kick;
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            drainActive_=false;
+            kick=kickLocked();
+        }
+        signalDrain(kick);
+    }
     void drain() {
         for(;;){
             Handle x;
             Submit call;
             {
                 std::lock_guard<std::mutex> lock(lock_);
-                if(pending_.empty()||pending_.front()->state==State::Enqueued){
+                if(pending_.empty()||(pending_.front()->state!=State::Committed&&pending_.front()->state!=State::Abandoned)){
                     drainActive_=false;
                     return;
                 }

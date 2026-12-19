@@ -41,6 +41,7 @@
 #include "../p1274_user.h"
 #include "p12751_layout_abi.h"
 #include "p1564_init.h"
+#include "p1596_command_order.h"
 #include "s9_bootarg_flag.h"
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -649,17 +650,18 @@ static void noteDrawablePresent(id drawable,const char *how) {
 // (PPSSPP's menu showed bands of its frame over black). An extended-range one is then made what its surface says it is
 // (drawable_xr_to_surface): the Astronomy wallpaper (AegirPoster) presents its BGR10_XR_sRGB drawable so, and the compositor showed
 // the XR words as BGRA bytes: black, with a blue patch (docs/metal.md, phase 5).
-static void drawableBeforePresent(id drawable);   // (after waitForResource, below)
+static void presentWhenReady(id drawable,void (^forward)(void));   // resource snapshot below
 static void drawablePresent(id self_,SEL cmd) {
- noteDrawablePresent(self_,"-present");drawableBeforePresent(self_);((void(*)(id,SEL))gDrawablePresent)(self_,cmd);
+ noteDrawablePresent(self_,"-present");
+ presentWhenReady(self_,^{((void(*)(id,SEL))gDrawablePresent)(self_,cmd);});
 }
 static void drawablePresentAtTime(id self_,SEL cmd,CFTimeInterval t) {
- noteDrawablePresent(self_,"-presentAtTime:");drawableBeforePresent(self_);
- ((void(*)(id,SEL,CFTimeInterval))gDrawablePresentAtTime)(self_,cmd,t);
+ noteDrawablePresent(self_,"-presentAtTime:");
+ presentWhenReady(self_,^{((void(*)(id,SEL,CFTimeInterval))gDrawablePresentAtTime)(self_,cmd,t);});
 }
 static void drawablePresentAfter(id self_,SEL cmd,CFTimeInterval t) {
- noteDrawablePresent(self_,"-presentAfterMinimumDuration:");drawableBeforePresent(self_);
- ((void(*)(id,SEL,CFTimeInterval))gDrawablePresentAfter)(self_,cmd,t);
+ noteDrawablePresent(self_,"-presentAfterMinimumDuration:");
+ presentWhenReady(self_,^{((void(*)(id,SEL,CFTimeInterval))gDrawablePresentAfter)(self_,cmd,t);});
 }
 static void watchDrawablePresents() {
  Class cls=objc_getClass("CAMetalDrawable");
@@ -1501,7 +1503,11 @@ static void s9P11Trace(const char *event,id object,void *handle,id dictionary,bo
     k,base,(unsigned long long)((uintptr_t)frames[k]-(uintptr_t)info.dli_fbase));
  }
 }
-@interface NBQueue : NBObject
+using NBCommandOrder=p1596::CommandOrder;
+@interface NBQueue : NBObject {
+ @public
+ std::shared_ptr<NBCommandOrder> order;
+}
 @property(nonatomic) NmbQueue *handle;
 @property(nonatomic) unsigned p1576Id;
 @property(nonatomic) uint64_t p1576Born;
@@ -1510,6 +1516,7 @@ static void s9P11Trace(const char *event,id object,void *handle,id dictionary,bo
 @end
 @interface NBCommandBuffer : NBObject {
 @public
+ NBCommandOrder::Handle orderTicket;
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
  uint32_t createCpu,createTid,commitCpu,commitTid;
@@ -1535,34 +1542,86 @@ static void s9P11Trace(const char *event,id object,void *handle,id dictionary,bo
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
 @property(nonatomic) BOOL schedulingDelivered;
+@property(atomic,strong) dispatch_queue_t deliveringCompletionQueue;
+- (void)submitReserved;
+- (void)refuseSubmission;
+- (BOOL)waitForNativeCompletion;
 - (void)refuse:(NSString *)what;
 @end
+// Keep native callback routes. Do not wait on the group of a handler
+// whose return is required to leave that group.
+struct NBCommandCallback {
+ const NBCommandCallback *prior;
+ NBCommandBuffer * __unsafe_unretained buffer;
+ dispatch_queue_t __unsafe_unretained delivery;
+ static inline thread_local const NBCommandCallback *active=nullptr;
+ NBCommandCallback(NBCommandBuffer *buffer,dispatch_queue_t delivery)
+  :prior(active),buffer(buffer),delivery(delivery){active=this;}
+ ~NBCommandCallback(){active=prior;}
+ static bool conflicts(NBCommandBuffer *target,dispatch_queue_t delivery){
+  for(auto *frame=active;frame;frame=frame->prior)
+   if(frame->buffer==target || (delivery && frame->delivery==delivery))return true;
+  return false;
+ }
+};
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 @end
+static bool resourceDependsOn(id resource,NBCommandBuffer *commandBuffer) {
+ int dependency=-1;
+ if([resource isKindOfClass:[NBBuffer class]])dependency=nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle]);
+ else if([resource isKindOfClass:[NBTexture class]])dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle]);
+ gResourceChecks++;
+ // The pinned runtime includes exact storage aliases for ended encoders.
+ // Unknown still waits. Re-audit before exposing indirect encoders.
+ if(dependency==0)gResourceSkipped++;
+ return dependency!=0;
+}
+static NSArray<NBCommandBuffer *> *resourceDependencies(id resource) {
+ NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+ NSMutableArray<NBCommandBuffer *> *dependencies=nil;
+ for(NBCommandBuffer *commandBuffer in pending) {
+  if(resourceDependsOn(resource,commandBuffer)){
+   if(!dependencies)dependencies=[NSMutableArray array];
+   [dependencies addObject:commandBuffer];
+  }
+ }
+ return dependencies;
+}
 static void waitForResource(id resource) {
  const uint64_t began=nowUs();
  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
- for(NBCommandBuffer *commandBuffer in pending) {
-  int dependency=-1;
-  if([resource isKindOfClass:[NBBuffer class]])dependency=nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle]);
-  else if([resource isKindOfClass:[NBTexture class]])dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle]);
-  gResourceChecks++;
-  // An unknown result retains the old conservative wait. False means no matching storage
-  // (or GPU work already completed), not a fabricated completion for a pending dependency.
-  if(dependency!=0)[(id<MTLCommandBuffer>)commandBuffer waitUntilCompleted];else gResourceSkipped++;
- }
+ for(NBCommandBuffer *commandBuffer in pending)
+  if(resourceDependsOn(resource,commandBuffer))[(id<MTLCommandBuffer>)commandBuffer waitUntilCompleted];
  gTimeResourceWait.add(began);
 }
-static void drawableBeforePresent(id drawable) {
- if(tPresentingForBuffer || ![drawable respondsToSelector:@selector(texture)])return;
+static void presentWhenReady(id drawable,void (^forward)(void)) {
+ if(tPresentingForBuffer || ![drawable respondsToSelector:@selector(texture)]){forward();return;}
  id texture=[(id<CAMetalDrawable>)drawable texture];
- if(![texture isKindOfClass:[NBTexture class]])return;
- waitForResource(texture);
- const MTLPixelFormat format=[(id<MTLTexture>)texture pixelFormat];
- if(format!=MTLPixelFormatBGR10_XR && format!=MTLPixelFormatBGR10_XR_sRGB)return;
- drawable_xr_to_surface((id<MTLDrawable>)drawable);
+ if(![texture isKindOfClass:[NBTexture class]]){forward();return;}
+ const uint64_t began=nowUs();
+ NSArray<NBCommandBuffer *> *dependencies=resourceDependencies(texture);
+ void (^ready)(void)=^{
+  for(NBCommandBuffer *commandBuffer in dependencies){
+   if(![commandBuffer waitForNativeCompletion]){
+    gTimeResourceWait.add(began);
+    NBLOG(@"native-metal: drawable present withheld: dependency completion not observed");
+    return;
+   }
+  }
+  gTimeResourceWait.add(began);
+  const MTLPixelFormat format=[(id<MTLTexture>)texture pixelFormat];
+  if(format==MTLPixelFormatBGR10_XR || format==MTLPixelFormatBGR10_XR_sRGB)
+   drawable_xr_to_surface((id<MTLDrawable>)drawable);
+  forward();
+ };
+ // MoltenVK can present from a scheduled handler. Keep the exact dependency
+ // snapshot; waiting on this callback thread can block the runtime completion
+ // gate that those dependencies need. Capture drawable and invoke once off-thread.
+ if(NBCommandCallback::active && dependencies.count)
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),ready);
+ else ready();
 }
 // The barrier scope of a list of resources: their kinds.
 static MTLBarrierScope barrierScopeOf(const id<MTLResource> __unsafe_unretained resources[],NSUInteger count) {
@@ -2003,6 +2062,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 }
 - (void)dealloc {
  if(_p1576Id){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u buffer=%u event=buffer_release committed=%u age_us=%llu",getpid(),_queue.p1576Id,_p1576Id,(unsigned)self.committed,(unsigned long long)(nowUs()-createdUs));p1575NativeRow(line);}
+ if(orderTicket)_queue->order->abandon(orderTicket);
  if(_s9UserDictionary) s9P11Trace("command-dealloc",self,_handle,_s9UserDictionary,false);
  prideCommand("command_release",PrideBucket::Release,self);
  nmb_command_buffer_release(_handle);
@@ -2075,7 +2135,12 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 }
 - (MTLCommandBufferStatus)status {
  if(self.failedLocally)return MTLCommandBufferStatusError;
- return (MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
+ const auto native=(MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
+ if(native!=MTLCommandBufferStatusNotEnqueued)return native;
+ if(self.committed)return MTLCommandBufferStatusCommitted;
+ if(orderTicket && _queue->order->status(orderTicket)==NBCommandOrder::State::Enqueued)
+  return MTLCommandBufferStatusEnqueued;
+ return native;
 }
 - (NSError *)error {
  if(self.failedLocally)return nbError(self.encodeFailure);
@@ -2091,7 +2156,13 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
 - (CFTimeInterval)kernelStartTime {return 0;}
 - (CFTimeInterval)kernelEndTime {return 0;}
-- (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
+- (BOOL)commitAndWaitUntilSubmitted {
+ [(id<MTLCommandBuffer>)self commit];
+ if(self.failedLocally || _queue->order->wait(orderTicket,NBCommandOrder::Wait::Handoff)!=NBCommandOrder::WaitResult::Observed)return NO;
+ [self waitUntilScheduled];
+ const auto observed=self.status;
+ return observed==MTLCommandBufferStatusScheduled || observed==MTLCommandBufferStatusCompleted;
+}
 - (CFTimeInterval)GPUStartTime {return nmb_command_buffer_gpu_time(_handle,false);}
 - (CFTimeInterval)GPUEndTime {return nmb_command_buffer_gpu_time(_handle,true);}
 - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)what {
@@ -2173,15 +2244,17 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
 // An extended-range drawable is made what its surface says it is first (drawable_xr_to_surface).
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
- [self addCompletedHandler:^(id<MTLCommandBuffer>){drawable_xr_to_surface(drawable);presentForBuffer(drawable,PresentNow,0);}];
+ [self addCompletedHandler:^(id<MTLCommandBuffer> buffer){if(buffer.status==MTLCommandBufferStatusCompleted){drawable_xr_to_surface(drawable);presentForBuffer(drawable,PresentNow,0);}}];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {
- [self addCompletedHandler:^(id<MTLCommandBuffer>){drawable_xr_to_surface(drawable);presentForBuffer(drawable,PresentAtTime,time);}];
+ [self addCompletedHandler:^(id<MTLCommandBuffer> buffer){if(buffer.status==MTLCommandBufferStatusCompleted){drawable_xr_to_surface(drawable);presentForBuffer(drawable,PresentAtTime,time);}}];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
- [self addCompletedHandler:^(id<MTLCommandBuffer>){drawable_xr_to_surface(drawable);presentForBuffer(drawable,PresentAfterMinimumDuration,duration);}];
+ [self addCompletedHandler:^(id<MTLCommandBuffer> buffer){if(buffer.status==MTLCommandBufferStatusCompleted){drawable_xr_to_surface(drawable);presentForBuffer(drawable,PresentAfterMinimumDuration,duration);}}];
 }
-- (void)enqueue {}
+- (void)enqueue {
+ @synchronized(self){if(!self.committed)_queue->order->enqueue(orderTicket);}
+}
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
  if(self.committed){[self refuse:@"event encoded after commit"];return;}
@@ -2193,6 +2266,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
 // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
 - (void)didSchedule {
+ if(!_queue->order->scheduled(orderTicket))return;
  prideCommand("scheduled",PrideBucket::Progress,self);
  {
   const uint64_t took=nowUs()-self.committedUs;
@@ -2205,7 +2279,8 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
   _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
  }
  void (^run)(void)=^{
-  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
+  NBCommandCallback scope(self,nil);
+  self->_queue->order->withCallback([&]{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});
   dispatch_group_leave(self->_schedulingHandlers);
  };
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
@@ -2227,20 +2302,27 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
   if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
  }
- void (^run)(void)=^{
-  for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);
-  dispatch_group_leave(self->_handlers);
- };
  dispatch_queue_t queue=_queue.completionQueue;
+ self.deliveringCompletionQueue=queue;
+ void (^run)(void)=^{
+  NBCommandCallback scope(self,queue);
+  self->_queue->order->withCallback([&]{for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);});
+  dispatch_group_leave(self->_handlers);
+  self.deliveringCompletionQueue=nil;
+ };
  if(queue)dispatch_async(queue,run);else run();
 }
 - (void)commit {
  if(_s9UserDictionary) s9P11Trace("command-commit",self,_handle,_s9UserDictionary,false);
- if(self.committed){NBLOG(@"native-metal: commit twice");return;}
- self.committed=YES;
+ @synchronized(self){
+  if(self.committed || !_queue->order->prepare(orderTicket)){NBLOG(@"native-metal: commit twice or no reservation");return;}
+  self.committedUs=nowUs();
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
+  self.committed=YES;
+ }
  prideCommand("commit_request",PrideBucket::Progress,self);
  if(_p1576Id){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u buffer=%u event=commit_request draws=%u dispatches=%u blits=%u scope=not_gpu_completion",getpid(),_queue.p1576Id,_p1576Id,encodedWork.draws,encodedWork.dispatches,encodedWork.blits);p1575NativeRow(line);}
- self.committedUs=nowUs();
  commitCpu=threadCpuUs();commitTid=threadIdLow();sampleWindowClose();
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
@@ -2254,9 +2336,15 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
    encodedWork.draws,(unsigned long long)(encodedWork.pixels>>10),encodedWork.dispatches,encodedWork.blits);
  if(self.commitIndex==1 || self.commitIndex==100 || self.commitIndex%1000==0)sayTally(self.commitIndex);
  p141_report();
- dispatch_group_enter(_handlers);
- dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
+ // Only ready head work submits inline as before. A later commit returns
+ // without calling Vulkan or waiting for an uncommitted reservation.
+ if(!_queue->order->commit(orderTicket,[self](const NBCommandOrder::Handle&){[self submitReserved];},true)){
+  [self refuse:@"queue reservation refused"];
+  [self refuseSubmission];
+ }
+}
+- (void)submitReserved {
  if(!self.encodeFailure) {
   P141Scope p141_measure(3);
   flushSurfaces(_surfaces);
@@ -2264,12 +2352,19 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
   void *context=(__bridge_retained void *)self;
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+    _queue->order->publishHandoff(orderTicket,true);
     prideCommand("submit_return",PrideBucket::Progress,self);[self fireEarly];return;
    }
   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
  }
+ [self refuseSubmission];
+}
+- (void)refuseSubmission {
  self.failedLocally=YES;gCommitFailures++;
+ if(_queue->order->publishHandoff(orderTicket,false))
+  _queue->order->complete(orderTicket,false);
+ else _queue->order->refusePrepared(orderTicket);
  prideCommand("submit_return",PrideBucket::Refusal,self,0,1);
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
 }
@@ -2281,10 +2376,20 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
  dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});
 }
+- (BOOL)waitForNativeCompletion {
+ if(!self.committed)return NO;
+ if(self.failedLocally)return YES;
+ const auto handoff=_queue->order->wait(orderTicket,NBCommandOrder::Wait::Handoff);
+ if(handoff==NBCommandOrder::WaitResult::Failed)return self.failedLocally;
+ if(handoff!=NBCommandOrder::WaitResult::Observed)return NO;
+ return nmb_command_buffer_wait(_handle,0)==0;
+}
 - (void)waitUntilCompleted {
  if(!self.committed)return;
  const uint64_t began=nowUs();
- if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
+ if(NBCommandCallback::conflicts(self,self.deliveringCompletionQueue?:_queue.completionQueue)
+    && dispatch_group_wait(_handlers,DISPATCH_TIME_NOW)!=0)return;
+ if(![self waitForNativeCompletion])return;
  const uint32_t cpuStart=threadCpuUs();
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
  {
@@ -2297,8 +2402,14 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
 - (void)waitUntilScheduled {
  if(!self.committed)return;
  const uint64_t began=nowUs();
- if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
-  NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+ if(NBCommandCallback::conflicts(self,nil)
+    && dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_NOW)!=0)return;
+ if(!self.failedLocally){
+  const auto handoff=_queue->order->wait(orderTicket,NBCommandOrder::Wait::Handoff);
+  if(handoff==NBCommandOrder::WaitResult::Observed && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
+  if(handoff!=NBCommandOrder::WaitResult::Observed && !self.failedLocally)return;
  }
  const uint32_t cpuStart=threadCpuUs();
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
@@ -2314,13 +2425,15 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs) {
  if(!earlyOn())return;
  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
  for(NBCommandBuffer *commandBuffer in pending)
-  if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer.committedUs<=beforeUs)nmb_command_buffer_wait(commandBuffer.handle,0);
+  if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer.committedUs<=beforeUs)[commandBuffer waitForNativeCompletion];
 }
 static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSchedule];}
 // The runtime's completion: the command buffer's own reference, taken at commit, is given back here.
 static void completed(void *context) {
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
+ const bool success=commandBuffer.status==MTLCommandBufferStatusCompleted;
+ commandBuffer.queue->order->complete(commandBuffer->orderTicket,success);
  {
   const uint64_t took=nowUs()-commandBuffer.committedUs;
   gTimeEncodeToCommit.count++;gTimeEncodeToCommit.total+=took;
@@ -2354,6 +2467,15 @@ static void completed(void *context) {
 }
 
 @implementation NBQueue
+- (instancetype)init {
+ if((self=[super init])){
+  order=NBCommandOrder::make([](NBCommandOrder::Task task){
+   auto retained=std::make_shared<NBCommandOrder::Task>(std::move(task));
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{(*retained)();});
+  });
+ }
+ return self;
+}
 - (void)dealloc {
  if(_p1576Id){char line[192];snprintf(line,sizeof(line),"p1576-vt-queue: pid=%d queue=%u event=release buffers=%u age_us=%llu",getpid(),_p1576Id,self.p1576Buffers,(unsigned long long)(nowUs()-_p1576Born));p1575NativeRow(line);}
  (void)prideIdentity(self,0,false,true);
@@ -2376,6 +2498,7 @@ static void completed(void *context) {
  }
  if(_p1576Id)@synchronized(self){self.p1576Buffers++;}
  NBCommandBuffer *commandBuffer=[NBCommandBuffer new];commandBuffer.handle=handle;commandBuffer.queue=self;commandBuffer.p1576Id=trace76;
+ commandBuffer->orderTicket=order->makeTicket();
  if(traceQueue && commandBuffer && (pridePending(PrideBucket::Cmd)||pridePending(PrideBucket::Dict)||
                                     pridePending(PrideBucket::Bind)||pridePending(PrideBucket::Progress))) {
   if(prideIdentity(commandBuffer,traceQueue,true).id)prideCommand("command_create",PrideBucket::Cmd,commandBuffer);
