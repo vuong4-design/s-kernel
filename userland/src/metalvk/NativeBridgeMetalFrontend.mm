@@ -42,6 +42,7 @@
 #include "p12751_layout_abi.h"
 #include "p1564_init.h"
 #include "p1596_command_order.h"
+#include "p1596_parallel_render.h"
 #include "p1596_storage_observation.h"
 #include "s9_bootarg_flag.h"
 #import <QuartzCore/CAMetalLayer.h>
@@ -1517,7 +1518,7 @@ using NBCommandOrder=p1596::CommandOrder;
 @property(nonatomic) unsigned p1576Buffers;
 @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
 @end
-@interface NBCommandBuffer : NBObject {
+@interface NBCommandBuffer : NBObject <MTLCommandBuffer> {
 @public
  NBCommandOrder::Handle orderTicket;
  p1596::SurfaceDependencies surfaceDependencies;
@@ -1964,6 +1965,388 @@ static void prideBind(__unsafe_unretained NBCommandBuffer *buffer,__unsafe_unret
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
 @end
 
+
+struct NBParallelReplaySlot { __strong NBRenderEncoder *native=nil; };
+@interface NBParallelSubRenderEncoder : NBObject {
+@public
+ std::shared_ptr<p1596::ParallelRenderCoordinator> coordinator;
+ std::shared_ptr<p1596::ParallelRenderCoordinator::SubPass> subPass;
+ std::shared_ptr<NBParallelReplaySlot> replaySlot;
+}
+@property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+@end
+
+@implementation NBParallelSubRenderEncoder
+- (void)dealloc {
+ if(coordinator && subPass) {
+  bool stillOpen=false;
+  {
+   std::lock_guard<std::mutex> lock(subPass->mu);
+   stillOpen=!subPass->ended;
+  }
+  if(stillOpen) {
+   coordinator->failSubPass(subPass,"parallelRenderCommandEncoder: subencoder deallocated before endEncoding");
+   (void)coordinator->endSubPass(subPass);
+  }
+ }
+}
+- (id<MTLDevice>)device {return [super device];}
+- (uint64_t)globalTraceObjectID {return (uint64_t)(uintptr_t)self;}
+- (void)recordOp:(void (^)(NBRenderEncoder *native))block {
+ if(!coordinator || !subPass || !block)return;
+ std::string err;
+ auto slot=replaySlot;
+ NBCommandBuffer *cb=_commandBuffer;
+ void (^copied)(NBRenderEncoder *)=[block copy];
+ if(!coordinator->record(subPass,[slot,copied](){
+  NBRenderEncoder *native=slot?slot->native:nil;
+  if(native)copied(native);
+ },&err)) {
+  [cb refuse:[NSString stringWithUTF8String:err.c_str()]];
+ }
+}
+- (void)endEncoding {
+ if(!coordinator || !subPass)return;
+ std::string err;
+ if(!coordinator->endSubPass(subPass,&err))
+  [_commandBuffer refuse:[NSString stringWithUTF8String:err.c_str()]];
+}
+- (void)insertDebugSignpost:(NSString *)s {(void)s;}
+- (void)pushDebugGroup:(NSString *)s {(void)s;}
+- (void)popDebugGroup {}
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+ [self recordOp:^(NBRenderEncoder *n){[n setRenderPipelineState:state];}];
+}
+- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setVertexBuffer:b offset:o atIndex:i];}];
+}
+- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentBuffer:b offset:o atIndex:i];}];
+}
+- (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setVertexBufferOffset:o atIndex:i];}];
+}
+- (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentBufferOffset:o atIndex:i];}];
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+ NSMutableArray *bufs=[NSMutableArray arrayWithCapacity:r.length];
+ std::vector<NSUInteger> offs(r.length);
+ for(NSUInteger k=0;k<r.length;k++){[bufs addObject:b[k]?:(id)[NSNull null]];offs[k]=o[k];}
+ auto sharedOffs=std::make_shared<std::vector<NSUInteger>>(std::move(offs));
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){
+   id obj=bufs[k];
+   [n setVertexBuffer:(obj==[NSNull null]?nil:obj) offset:(*sharedOffs)[k] atIndex:r.location+k];
+  }
+ }];
+}
+- (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+ NSMutableArray *bufs=[NSMutableArray arrayWithCapacity:r.length];
+ std::vector<NSUInteger> offs(r.length);
+ for(NSUInteger k=0;k<r.length;k++){[bufs addObject:b[k]?:(id)[NSNull null]];offs[k]=o[k];}
+ auto sharedOffs=std::make_shared<std::vector<NSUInteger>>(std::move(offs));
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){
+   id obj=bufs[k];
+   [n setFragmentBuffer:(obj==[NSNull null]?nil:obj) offset:(*sharedOffs)[k] atIndex:r.location+k];
+  }
+ }];
+}
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)len atIndex:(NSUInteger)i {
+ NSData *copy=(p && len)?[NSData dataWithBytes:p length:len]:[NSData data];
+ [self recordOp:^(NBRenderEncoder *n){[n setVertexBytes:copy.bytes length:copy.length atIndex:i];}];
+}
+- (void)setFragmentBytes:(const void *)p length:(NSUInteger)len atIndex:(NSUInteger)i {
+ NSData *copy=(p && len)?[NSData dataWithBytes:p length:len]:[NSData data];
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentBytes:copy.bytes length:copy.length atIndex:i];}];
+}
+- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setVertexTexture:t atIndex:i];}];
+}
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentTexture:t atIndex:i];}];
+}
+- (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+ NSMutableArray *texs=[NSMutableArray arrayWithCapacity:r.length];
+ for(NSUInteger k=0;k<r.length;k++)[texs addObject:t[k]?:(id)[NSNull null]];
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){id obj=texs[k];[n setVertexTexture:(obj==[NSNull null]?nil:obj) atIndex:r.location+k];}
+ }];
+}
+- (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+ NSMutableArray *texs=[NSMutableArray arrayWithCapacity:r.length];
+ for(NSUInteger k=0;k<r.length;k++)[texs addObject:t[k]?:(id)[NSNull null]];
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){id obj=texs[k];[n setFragmentTexture:(obj==[NSNull null]?nil:obj) atIndex:r.location+k];}
+ }];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setVertexSamplerState:s atIndex:i];}];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentSamplerState:s atIndex:i];}];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+ NSMutableArray *samps=[NSMutableArray arrayWithCapacity:r.length];
+ for(NSUInteger k=0;k<r.length;k++)[samps addObject:s[k]?:(id)[NSNull null]];
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){id obj=samps[k];[n setVertexSamplerState:(obj==[NSNull null]?nil:obj) atIndex:r.location+k];}
+ }];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+ NSMutableArray *samps=[NSMutableArray arrayWithCapacity:r.length];
+ for(NSUInteger k=0;k<r.length;k++)[samps addObject:s[k]?:(id)[NSNull null]];
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){id obj=samps[k];[n setFragmentSamplerState:(obj==[NSNull null]?nil:obj) atIndex:r.location+k];}
+ }];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setVertexSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:i];}];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:i];}];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r {
+ NSMutableArray *samps=[NSMutableArray arrayWithCapacity:r.length];
+ auto vlo=std::make_shared<std::vector<float>>(lo,lo+r.length);
+ auto vhi=std::make_shared<std::vector<float>>(hi,hi+r.length);
+ for(NSUInteger k=0;k<r.length;k++)[samps addObject:s[k]?:(id)[NSNull null]];
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){id obj=samps[k];[n setVertexSamplerState:(obj==[NSNull null]?nil:obj) lodMinClamp:(*vlo)[k] lodMaxClamp:(*vhi)[k] atIndex:r.location+k];}
+ }];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r {
+ NSMutableArray *samps=[NSMutableArray arrayWithCapacity:r.length];
+ auto vlo=std::make_shared<std::vector<float>>(lo,lo+r.length);
+ auto vhi=std::make_shared<std::vector<float>>(hi,hi+r.length);
+ for(NSUInteger k=0;k<r.length;k++)[samps addObject:s[k]?:(id)[NSNull null]];
+ [self recordOp:^(NBRenderEncoder *n){
+  for(NSUInteger k=0;k<r.length;k++){id obj=samps[k];[n setFragmentSamplerState:(obj==[NSNull null]?nil:obj) lodMinClamp:(*vlo)[k] lodMaxClamp:(*vhi)[k] atIndex:r.location+k];}
+ }];
+}
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+ [self recordOp:^(NBRenderEncoder *n){[n setDepthStencilState:state];}];
+}
+- (void)setViewport:(MTLViewport)v {
+ [self recordOp:^(NBRenderEncoder *n){[n setViewport:v];}];
+}
+- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)count {
+ auto vec=std::make_shared<std::vector<MTLViewport>>(v,v+count);
+ [self recordOp:^(NBRenderEncoder *n){[n setViewports:vec->data() count:vec->size()];}];
+}
+- (void)setScissorRect:(MTLScissorRect)r {
+ [self recordOp:^(NBRenderEncoder *n){[n setScissorRect:r];}];
+}
+- (void)setScissorRects:(const MTLScissorRect [])r count:(NSUInteger)count {
+ auto vec=std::make_shared<std::vector<MTLScissorRect>>(r,r+count);
+ [self recordOp:^(NBRenderEncoder *n){[n setScissorRects:vec->data() count:vec->size()];}];
+}
+- (void)setCullMode:(MTLCullMode)m {[self recordOp:^(NBRenderEncoder *n){[n setCullMode:m];}];}
+- (void)setFrontFacingWinding:(MTLWinding)w {[self recordOp:^(NBRenderEncoder *n){[n setFrontFacingWinding:w];}];}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)f {[self recordOp:^(NBRenderEncoder *n){[n setTriangleFillMode:f];}];}
+- (void)setDepthClipMode:(MTLDepthClipMode)m {[self recordOp:^(NBRenderEncoder *n){[n setDepthClipMode:m];}];}
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+ [self recordOp:^(NBRenderEncoder *n){[n setDepthBias:bias slopeScale:slope clamp:clamp];}];
+}
+- (void)setLineWidth:(float)width {[self recordOp:^(NBRenderEncoder *n){[n setLineWidth:width];}];}
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+ [self recordOp:^(NBRenderEncoder *n){[n setVisibilityResultMode:mode offset:offset];}];
+}
+- (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+ [self recordOp:^(NBRenderEncoder *n){[n setFragmentTexture:t atTextureIndex:ti samplerState:s atSamplerIndex:si];}];
+}
+- (NSUInteger)tileWidth {return 0;}
+- (NSUInteger)tileHeight {return 0;}
+- (void)setTileTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {(void)t;(void)i;if(coordinator&&subPass)coordinator->failSubPass(subPass,"tile shaders are not supported");[_commandBuffer refuse:@"tile shaders are not supported"];}
+- (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;if(coordinator&&subPass)coordinator->failSubPass(subPass,"tile shaders are not supported");[_commandBuffer refuse:@"tile shaders are not supported"];}
+- (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;if(coordinator&&subPass)coordinator->failSubPass(subPass,"tile shaders are not supported");[_commandBuffer refuse:@"tile shaders are not supported"];}
+- (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;if(coordinator&&subPass)coordinator->failSubPass(subPass,"tile shaders are not supported");[_commandBuffer refuse:@"tile shaders are not supported"];}
+- (void)setStencilReferenceValue:(uint32_t)v {[self recordOp:^(NBRenderEncoder *n){[n setStencilReferenceValue:v];}];}
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+ [self recordOp:^(NBRenderEncoder *n){[n setStencilFrontReferenceValue:f backReferenceValue:b];}];
+}
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+ [self recordOp:^(NBRenderEncoder *n){[n setBlendColorRed:r green:g blue:b alpha:a];}];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)cnt instanceCount:(NSUInteger)inst baseInstance:(NSUInteger)bi {
+ [self recordOp:^(NBRenderEncoder *n){[n drawPrimitives:t vertexStart:s vertexCount:cnt instanceCount:inst baseInstance:bi];}];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)cnt instanceCount:(NSUInteger)inst {
+ [self recordOp:^(NBRenderEncoder *n){[n drawPrimitives:t vertexStart:s vertexCount:cnt instanceCount:inst];}];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)cnt {
+ [self recordOp:^(NBRenderEncoder *n){[n drawPrimitives:t vertexStart:s vertexCount:cnt];}];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)cnt indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                instanceCount:(NSUInteger)inst baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
+ [self recordOp:^(NBRenderEncoder *n){[n drawIndexedPrimitives:t indexCount:cnt indexType:k indexBuffer:b indexBufferOffset:o instanceCount:inst baseVertex:bv baseInstance:bi];}];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)cnt indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                instanceCount:(NSUInteger)inst {
+ [self recordOp:^(NBRenderEncoder *n){[n drawIndexedPrimitives:t indexCount:cnt indexType:k indexBuffer:b indexBufferOffset:o instanceCount:inst];}];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)cnt indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o {
+ [self recordOp:^(NBRenderEncoder *n){[n drawIndexedPrimitives:t indexCount:cnt indexType:k indexBuffer:b indexBufferOffset:o];}];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o {
+ [self recordOp:^(NBRenderEncoder *n){[n drawPrimitives:t indirectBuffer:b indirectBufferOffset:o];}];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)io
+               indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o {
+ [self recordOp:^(NBRenderEncoder *n){[n drawIndexedPrimitives:t indexType:k indexBuffer:ib indexBufferOffset:io indirectBuffer:b indirectBufferOffset:o];}];
+}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {[self recordOp:^(NBRenderEncoder *n){[n useResource:r usage:u stages:s];}];}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self recordOp:^(NBRenderEncoder *n){[n useResource:r usage:u];}];}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)cnt usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
+ NSMutableArray *res=[NSMutableArray arrayWithCapacity:cnt];
+ for(NSUInteger k=0;k<cnt;k++)if(r[k])[res addObject:r[k]];
+ [self recordOp:^(NBRenderEncoder *n){for(id<MTLResource> item in res)[n useResource:item usage:u stages:s];}];
+}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)cnt usage:(MTLResourceUsage)u {
+ NSMutableArray *res=[NSMutableArray arrayWithCapacity:cnt];
+ for(NSUInteger k=0;k<cnt;k++)if(r[k])[res addObject:r[k]];
+ [self recordOp:^(NBRenderEncoder *n){for(id<MTLResource> item in res)[n useResource:item usage:u];}];
+}
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {[self recordOp:^(NBRenderEncoder *n){[n useHeap:h stages:s];}];}
+- (void)useHeap:(id<MTLHeap>)h {[self recordOp:^(NBRenderEncoder *n){[n useHeap:h];}];}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)cnt stages:(MTLRenderStages)s {
+ NSMutableArray *heaps=[NSMutableArray arrayWithCapacity:cnt];
+ for(NSUInteger k=0;k<cnt;k++)if(h[k])[heaps addObject:h[k]];
+ [self recordOp:^(NBRenderEncoder *n){for(id<MTLHeap> item in heaps)[n useHeap:item stages:s];}];
+}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)cnt {
+ NSMutableArray *heaps=[NSMutableArray arrayWithCapacity:cnt];
+ for(NSUInteger k=0;k<cnt;k++)if(h[k])[heaps addObject:h[k]];
+ [self recordOp:^(NBRenderEncoder *n){for(id<MTLHeap> item in heaps)[n useHeap:item];}];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ [self recordOp:^(NBRenderEncoder *n){[n memoryBarrierWithScope:scope afterStages:after beforeStages:before];}];
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)cnt afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ NSMutableArray *res=[NSMutableArray arrayWithCapacity:cnt];
+ for(NSUInteger k=0;k<cnt;k++)if(r[k])[res addObject:r[k]];
+ [self recordOp:^(NBRenderEncoder *n){
+  if(!res.count)return;
+  std::vector<id<MTLResource> __unsafe_unretained> raw;raw.reserve(res.count);
+  for(id<MTLResource> item in res)raw.push_back(item);
+  [n memoryBarrierWithResources:raw.data() count:raw.size() afterStages:after beforeStages:before];
+ }];
+}
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
+ [self recordOp:^(NBRenderEncoder *n){[n updateFence:fence afterStages:stages];}];
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
+ [self recordOp:^(NBRenderEncoder *n){[n waitForFence:fence beforeStages:stages];}];
+}
+@end
+
+@interface NBParallelRenderEncoder : NBObject <MTLParallelRenderCommandEncoder> {
+@public
+ std::shared_ptr<p1596::ParallelRenderCoordinator> coordinator;
+ std::shared_ptr<NBParallelReplaySlot> replaySlot;
+ uint64_t passWidth,passHeight;
+}
+@property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+@property(nonatomic,strong) MTLRenderPassDescriptor *passDescriptor;
+@end
+
+@implementation NBParallelRenderEncoder
+- (instancetype)init {
+ if((self=[super init])){
+  coordinator=std::make_shared<p1596::ParallelRenderCoordinator>();
+  replaySlot=std::make_shared<NBParallelReplaySlot>();
+ }
+ return self;
+}
+- (void)dealloc {
+ if(coordinator && !coordinator->isEnded())
+  [_commandBuffer refuse:@"parallelRenderCommandEncoder deallocated before endEncoding"];
+}
+- (id<MTLDevice>)device {return [super device];}
+- (uint64_t)globalTraceObjectID {return (uint64_t)(uintptr_t)self;}
+- (void)insertDebugSignpost:(NSString *)s {(void)s;}
+- (void)pushDebugGroup:(NSString *)s {(void)s;}
+- (void)popDebugGroup {}
+- (nullable id<MTLRenderCommandEncoder>)renderCommandEncoder {
+ std::string err;
+ auto sub=coordinator->createSubPass(&err);
+ if(!sub){[_commandBuffer refuse:[NSString stringWithUTF8String:err.c_str()]];return nil;}
+ NBParallelSubRenderEncoder *enc=[NBParallelSubRenderEncoder new];
+ enc.commandBuffer=_commandBuffer;
+ enc->coordinator=coordinator;
+ enc->subPass=std::move(sub);
+ enc->replaySlot=replaySlot;
+ return (id<MTLRenderCommandEncoder>)enc;
+}
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)index {
+ std::string err;
+ if(!coordinator->setColorStoreAction(index,storeAction,&err))
+  [_commandBuffer refuse:[NSString stringWithUTF8String:err.c_str()]];
+}
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+ std::string err;
+ if(!coordinator->setDepthStoreAction(storeAction,&err))
+  [_commandBuffer refuse:[NSString stringWithUTF8String:err.c_str()]];
+}
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction {
+ std::string err;
+ if(!coordinator->setStencilStoreAction(storeAction,&err))
+  [_commandBuffer refuse:[NSString stringWithUTF8String:err.c_str()]];
+}
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
+ (void)index;
+ if(options){coordinator->failCoordinator("parallelRenderCommandEncoder: store action options not supported");[_commandBuffer refuse:@"store action options"];}
+}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {
+ if(options){coordinator->failCoordinator("parallelRenderCommandEncoder: store action options not supported");[_commandBuffer refuse:@"store action options"];}
+}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {
+ if(options){coordinator->failCoordinator("parallelRenderCommandEncoder: store action options not supported");[_commandBuffer refuse:@"store action options"];}
+}
+- (void)endEncoding {
+ std::string err;
+ const bool ok=coordinator->finalizeAndReplay(
+  [&](const p1596::ParallelRenderCoordinator::StoreOverrides &ov)->bool {
+   MTLRenderPassDescriptor *finalDesc=[_passDescriptor copy];
+   for(size_t i=0;i<p1596::ParallelRenderCoordinator::kMaxColorAttachments;i++)
+    if(ov.color[i].has_value())finalDesc.colorAttachments[i].storeAction=(MTLStoreAction)*ov.color[i];
+   if(ov.depth.has_value())finalDesc.depthAttachment.storeAction=(MTLStoreAction)*ov.depth;
+   if(ov.stencil.has_value())finalDesc.stencilAttachment.storeAction=(MTLStoreAction)*ov.stencil;
+   id<MTLRenderCommandEncoder> native=[_commandBuffer renderCommandEncoderWithDescriptor:finalDesc];
+   if(!native || ![(id)native isKindOfClass:[NBRenderEncoder class]])return false;
+   replaySlot->native=(NBRenderEncoder *)native;
+   return true;
+  },
+  [&](){
+   NBRenderEncoder *n=replaySlot->native;
+   if(!n)return;
+   // Reset Metal default per-subencoder dynamic render state before replaying the next subencoder.
+   [n setCullMode:MTLCullModeNone];
+   [n setFrontFacingWinding:MTLWindingClockwise];
+   [n setTriangleFillMode:MTLTriangleFillModeFill];
+   [n setDepthClipMode:MTLDepthClipModeClip];
+   [n setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
+   [n setLineWidth:1.0f];
+   [n setStencilFrontReferenceValue:0 backReferenceValue:0];
+   [n setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:0.0f];
+   [n setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+   if(passWidth>0 && passHeight>0){
+    [n setViewport:(MTLViewport){0.0,0.0,(double)passWidth,(double)passHeight,0.0,1.0}];
+    [n setScissorRect:(MTLScissorRect){0,0,(NSUInteger)passWidth,(NSUInteger)passHeight}];
+   }
+  },
+  [&](){
+   NBRenderEncoder *n=replaySlot->native;
+   replaySlot->native=nil;
+   if(n)[n endEncoding];
+  },
+  &err);
+ replaySlot->native=nil;
+ if(!ok && !err.empty())[_commandBuffer refuse:[NSString stringWithUTF8String:err.c_str()]];
+}
+@end
+
 @interface NBBlitEncoder : NBEncoder
 @end
 @implementation NBBlitEncoder
@@ -2139,6 +2522,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
  prideCommand("dict_return",PrideBucket::Dict,self,tracedReturn!=nil);
  return tracedReturn;
 }
+- (id<MTLDevice>)device {return [super device];}
 - (id<MTLCommandQueue>)commandQueue {return (id<MTLCommandQueue>)_queue;}
 - (BOOL)retainedReferences {return YES;}
 // No shader logging and no encoder execution status are kept: Metal's answers where neither was asked for.
@@ -2256,6 +2640,61 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
  return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
+}
+- (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+ if(self.committed){[self refuse:@"parallelRenderCommandEncoder after commit"];return nil;}
+ if(!d){[self refuse:@"parallelRenderCommandEncoder missing descriptor"];return nil;}
+ uint64_t width=d.renderTargetWidth,height=d.renderTargetHeight;
+ auto checkTex=[&](id<MTLTexture> t)->bool {
+  if(!t)return true;
+  if(![(id)t isKindOfClass:[NBTexture class]])return false;
+  if(!width)width=t.width;
+  if(!height)height=t.height;
+  return true;
+ };
+ for(unsigned i=0;i<8;i++){
+  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+  if(!checkTex(c.texture) || !checkTex(c.resolveTexture)){[self refuse:@"foreign parallel color attachment"];return nil;}
+ }
+ if(!checkTex(d.depthAttachment.texture) || !checkTex(d.depthAttachment.resolveTexture) ||
+    !checkTex(d.stencilAttachment.texture) || !checkTex(d.stencilAttachment.resolveTexture)){
+  [self refuse:@"foreign parallel depth/stencil attachment"];return nil;
+ }
+ if(d.visibilityResultBuffer && ![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]]){
+  [self refuse:@"foreign parallel visibility result buffer"];return nil;
+ }
+ NBParallelRenderEncoder *parallel=[NBParallelRenderEncoder new];
+ parallel.commandBuffer=self;
+ parallel.passDescriptor=[d copy];
+ parallel->passWidth=width;
+ parallel->passHeight=height;
+ return parallel;
+}
+// PanVK (Mesa 25.0.7 pin) advertises sparseAddressSpaceSize=0 and no VK_QUEUE_SPARSE_BINDING_BIT;
+// sparse textures are not supported on this device, so both nullable encoders fail honestly.
+- (nullable id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+ [self refuse:@"resourceStateCommandEncoder: sparse textures not supported by device"];
+ return nil;
+}
+- (nullable id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d {
+ for(NSUInteger i=0;i<4;i++)if(d.sampleBufferAttachments[i].sampleBuffer){[self refuse:@"counter sample buffers"];break;}
+ [self refuse:@"resourceStateCommandEncoderWithDescriptor: sparse textures not supported by device"];
+ return nil;
+}
+// PanVK Mali-G72 does not support raytracing (supportsRaytracing=NO). The nullable overload
+// refuses and returns nil; the iOS 16.5 SDK nonnull descriptor overload refuses and raises
+// NSInternalInconsistencyException rather than fabricating an encoder or returning nil through nonnull.
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+ [self refuse:@"accelerationStructureCommandEncoder: raytracing not supported by device"];
+ return nil;
+}
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)d {
+ (void)d;
+ [self refuse:@"accelerationStructureCommandEncoderWithDescriptor: raytracing not supported by device"];
+ if(gMissing)gMissing("NBCommandBuffer",sel_getName(_cmd));
+ [NSException raise:NSInternalInconsistencyException
+             format:@"accelerationStructureCommandEncoderWithDescriptor: is not supported on device '%@' (supportsRaytracing = NO)",gName?:@"unknown"];
+ __builtin_unreachable();
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
@@ -2921,6 +3360,10 @@ static void p1273LayoutPlan(MTLTextureDescriptor *d,unsigned selector,bool backe
 // hardware's families (the bridge's TARGET_FAMILIES, journaled with their waived rows as F lines). No legacy feature set is claimed: the
 // base implementation reads Apple tables this device does not have.
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set {(void)set;return NO;}
+- (BOOL)supportsRaytracing {return NO;}
+- (BOOL)supportsRaytracingFromRender {return NO;}
+- (BOOL)supportsPrimitiveMotionBlur {return NO;}
+- (NSUInteger)sparseTileSizeInBytes {return 0;}
 // The original discovery (_MTLAddDevice) runs these four on every device it registers. The target's own versions fill the base class's limits
 // and feature tables from a hardware profile (`featureProfile`, `indirectArgumentBufferCapabilities`, a table of Apple GPUs) that this device
 // has not got: running them would claim an Apple GPU's capabilities. They are empty here, so a limit or feature the runtime measured is answered
