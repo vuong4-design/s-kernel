@@ -1,0 +1,320 @@
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -794,7 +794,9 @@
+         }
+         return Err(Unsupported::needs_any_of(Feature::Format, vec![missing]).into());
+     }
+-    if crate::spirv::requirements::extended_format(format) && !images.storage_extended_formats {
++    if crate::spirv::requirements::extended_format(format) && !images.storage_extended_formats
++        && !p1596_typed_store(cx, s, texel, choice, format)
++    {
+         p1596_format_slot(
+             crate::p1596_format_trace::TYPED, s, texel,
+             Some(choice.vk_format), format, Some(choice.alias.is_some()),
+@@ -816,6 +818,35 @@
+         return Err(Unsupported::not_representable(Feature::Format).into());
+     }
+     Ok((format, choice.class))
++}
++
++// Two observed direct-view 2D compute stores. The Vulkan capability itself is core 1.0;
++// this route substitutes an individual optimal-tiling format requirement for the aggregate
++// guarantee and is qualified again against the actual image/view at runtime.
++fn p1596_typed_store(
++    cx: &SelectCx<'_>,
++    s: &SlotPlan,
++    texel: TexelClass,
++    choice: &crate::pipeline::lower_inputs::StorageImageChoice,
++    format: crate::spv::ImageFormat,
++) -> bool {
++    use crate::device::requirements::FormatUsage;
++    use crate::spv::ImageFormat as F;
++    let format_ok = match (format, choice.vk_format, choice.class) {
++        (F::R8, vk::Format::R8_UNORM, StorageImageClass::Identity) => true,
++        (F::R16f, vk::Format::R16_SFLOAT,
++            StorageImageClass::Identity | StorageImageClass::HalfTowardZero
++            | StorageImageClass::HalfQuietNan) => true,
++        _ => false,
++    };
++    format_ok && choice.alias.is_none() && !choice.x_channel
++        && s.slot.stage == Stage::Kernel && s.slot.index == 0
++        && texel == TexelClass::Float
++        && s.shape.is_some_and(|shape| shape.dim == ImageDim::D2 && !shape.array
++            && !shape.ms && !shape.depth)
++        && s.uses.write && !s.uses.read && !s.uses.atomic && !s.uses.sample
++        && !s.uses.level_views && !s.uses.residency
++        && cx.profile.supports_format(choice.vk_format, FormatUsage::StorageImage)
+ }
+
+ /// The format of a `ulong` storage slot that is read or written: Metal binds only an `RG32Uint`
+--- a/crates/metal2vulkan/src/spirv/requirements/mod.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/mod.rs
+@@ -39,15 +39,15 @@
+ //!   requirement's facts to what [`derive`] finds: `subgroupSizeControl`, the stage in
+ //!   `requiredSubgroupSizeStages`, the size range, and `REQUIRE_FULL_SUBGROUPS`. The verifier
+ //!   accepts exactly those, and only where the module's own requirement justifies them.
+-//! - Device *format* usages are bind facts: the binder checks each format it binds against the
+-//!   device, so no module's requirements name one.
++//! - Device *format* usages are normally bind facts. The P1596 typed-store path records the
++//!   exact format instead of a global optional guarantee; the binder still checks the real view.
+
+ use std::collections::BTreeSet;
+
+ use crate::spv::Capability as Cap;
+
+ use crate::device::requirements::{
+-    ApiVersion, FloatControl, FloatWidth, Requirements, SpirvCapability, SpirvExtension,
++    ApiVersion, FloatControl, FloatWidth, FormatUsage, Requirements, SpirvCapability, SpirvExtension,
+     SubgroupOp, VkExtension, VkFeature, VkLimit, VkProperty,
+ };
+ use crate::device::subgroup::SubgroupRequirement;
+@@ -620,9 +620,32 @@
+             hit.spv = img.format as i32;
+             crate::p1596_format_trace::push(hit);
+             self.cap(Cap::StorageImageExtendedFormats);
+-            self.feat(VkFeature::ShaderStorageImageExtendedFormats);
++            // vkCreateShaderModule may declare this capability on Vulkan 1.0.
++            // Do not claim all extended formats; the target is independently checked.
++            match self.p1596_store_format(img) {
++                Some(format) => { self.r.formats.insert((format, FormatUsage::StorageImage)); }
++                None => self.feat(VkFeature::ShaderStorageImageExtendedFormats),
++            }
+         }
+         Ok(())
++    }
++
++    // This does not approve the bound image. Match only the two concrete typed, non-arrayed
++    // single-sample compute types. Reads and texel pointers restore the previous requirement
++    // below, even if a future lowering path emits one without going through storage_format.
++    fn p1596_store_format(&self, img: &ImageType) -> Option<crate::vk::Format> {
++        use crate::spv::ImageFormat as F;
++        if self.model != ExecModel::GLCompute || img.usage != ImageUsage::Storage
++            || img.dim != Dim::D2 || img.arrayed || img.multisampled || img.depth
++            || !matches!(self.ty(img.sampled_type), Ok(Type::Float { width: 32 }))
++        {
++            return None;
++        }
++        match img.format {
++            F::R16f => Some(crate::vk::Format::R16_SFLOAT),
++            F::R8 => Some(crate::vk::Format::R8_UNORM),
++            _ => None,
++        }
+     }
+
+     // ---- Module-scope variables ----
+@@ -1026,6 +1049,9 @@
+                     self.sparse_residency();
+                 }
+                 let img = self.image_of(*image)?;
++                if self.p1596_store_format(&img).is_some() {
++                    self.feat(VkFeature::ShaderStorageImageExtendedFormats);
++                }
+                 if img.format == crate::spv::ImageFormat::Unknown && img.dim != Dim::SubpassData {
+                     self.cap(Cap::StorageImageReadWithoutFormat);
+                     self.feat(VkFeature::ShaderStorageImageReadWithoutFormat);
+@@ -1040,6 +1066,11 @@
+                 if self.image_of(*image)?.format == crate::spv::ImageFormat::Unknown {
+                     self.cap(Cap::StorageImageWriteWithoutFormat);
+                     self.feat(VkFeature::ShaderStorageImageWriteWithoutFormat);
++                }
++            }
++            Inst::ImageTexelPointer { image, .. } => {
++                if self.p1596_store_format(&self.image_of(*image)?).is_some() {
++                    self.feat(VkFeature::ShaderStorageImageExtendedFormats);
+                 }
+             }
+             Inst::ImageQuery { .. } | Inst::ImageQueryLod { .. } => self.cap(Cap::ImageQuery),
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -121,6 +121,7 @@
+ use heap_tiled::{FreshDepth, FreshPattern};
+ use metal2vulkan::bind::{ImageViewDesc, TextureFacts};
+ use metal2vulkan::device::{
++    FormatUsage,
+     DeviceDescription, DeviceProfile, DriverFact, FormatSupport, PaddedReadsPolicy, VkFeature,
+ };
+ use metal2vulkan::error::{
+@@ -870,6 +871,12 @@
+     }
+ }
+
++fn p1596_storage_view_refused(format: Format) -> Error {
++    Error::Unsupported(Unsupported::needs(Feature::Format, Capability::Format {
++        format, usage: FormatUsage::StorageImage,
++    }))
++}
++
+ impl Image {
+     /// The image's plan: the one it was made of, or its storage form's once it took that
+     /// (`texture/storage_form.rs`), the same but for `STORAGE` usage.
+@@ -886,10 +893,68 @@
+             .fetch_add(1, Ordering::AcqRel);
+     }
+
++    /// The two typed storage formats admitted without the aggregate optional flag. Check the
++    /// current image backing the actual descriptor; a sampled use and the normal globally
++    /// supported path are unchanged. The known optimal runtime/heap image was already queried
++    /// and created on this device with its exact plan, including the mutable view-format list.
++    /// Do not accept a detached sink, external/linear backing, conversion or alias as that proof.
++    fn p1596_check_storage_view(&self, view: &VkView) -> Result<(), Error> {
++        use metal2vulkan::vk::{ImageType, ImageViewType, SampleCountFlags};
++        let profile = self.device.compile_device().profile();
++        let (metal, flags) = match view.format {
++            Format::R16_SFLOAT => (PixelFormat::R16Float, vk::ImageCreateFlags::empty()),
++            Format::R8_UNORM => (PixelFormat::R8Unorm, vk::ImageCreateFlags::MUTABLE_FORMAT),
++            format => return Err(p1596_storage_view_refused(format)),
++        };
++        let plan = self.plan();
++        let usage = ImageUsageFlags::STORAGE | ImageUsageFlags::SAMPLED
++            | ImageUsageFlags::TRANSFER_SRC | ImageUsageFlags::TRANSFER_DST;
++        let ordinary_owner = match &self.owner {
++            Owner::Runtime { shareable: false, .. } => true,
++            Owner::Heap(place) => !place.aliasable.load(Ordering::Acquire)
++                && place.heap.upgrade().and_then(|heap| heap.own_buffer())
++                    .is_some_and(|bytes| bytes.caller_memory().is_none()),
++            _ => false,
++        };
++        if ordinary_owner && !self.linear && self.form.plan().is_none()
++            && lock(&self.detached).is_none() && !self.host_copies
++            && plan.pixel_format == metal && plan.format == view.format
++            && plan.image_type == ImageType::TYPE_2D && plan.extent[2] == 1
++            && plan.samples == SampleCountFlags::from_raw(1) && plan.layers == 1
++            && view.usage == ImageUsageFlags::STORAGE && plan.usage == usage
++            && vk::ImageCreateFlags::from(plan.flags) == flags
++            && (plan.view_formats.is_empty() || plan.view_formats.contains(&view.format))
++            && view.view_type == ImageViewType::TYPE_2D && view.aspect == ImageAspectFlags::COLOR
++            && view.components == ComponentMapping::IDENTITY
++            && view.base_layer == 0 && view.layer_count == 1
++            && view.level_count != 0 && view.base_level.checked_add(view.level_count)
++                .is_some_and(|end| end <= plan.levels)
++            && profile.supports_format(view.format, FormatUsage::StorageImage)
++        {
++            return Ok(());
++        }
++        Err(p1596_storage_view_refused(view.format))
++    }
++
+     /// The `VkImageView` `view`, from the image's views or made now. `view` is checked against the
+     /// image's plan by the caller.
+     fn view(&self, view: &VkView) -> Result<vk::ImageView, Error> {
++        self.view_checked(view, false)
++    }
++
++    fn view_checked(&self, view: &VkView, p1596_typed_store: bool) -> Result<vk::ImageView, Error> {
+         let mut views = lock(&self.views);
++        if p1596_typed_store {
++            self.p1596_check_storage_view(view)?;
++            if !views.contains_key(view) {
++                let plan = self.plan();
++                let formats = plan.ash_view_formats();
++                let mut list = vk::ImageFormatListCreateInfo::default();
++                let info = plan.create_info(self.device.shared().sharing(), &formats, &mut list);
++                let limits = self.device.image_limits(&info, &formats)?;
++                check_image_limits(plan, TextureType::Type2D, &limits).map_err(Error::Unsupported)?;
++            }
++        }
+         if let Some(&raw) = views.get(view) {
+             return Ok(raw);
+         }
+@@ -4700,6 +4765,30 @@
+         }
+     }
+
++    // Bind the gate to the exact VkImageView the compute descriptor will use, with no usage
++    // shadow, depth twin, reinterpretation or cached cross-command approval.
++    pub(super) fn p1596_typed_store_view(
++        &self, call: &'static str, desc: &ImageViewDesc,
++    ) -> Result<vk::ImageView, Error> {
++        let Storage::Image(image) = &self.0.storage else {
++            return Err(p1596_storage_view_refused(desc.format));
++        };
++        if self.0.parent.is_some() || desc.twin || desc.shader_swizzle
++            || self.pixel_format() != match desc.format {
++                Format::R16_SFLOAT => PixelFormat::R16Float,
++                Format::R8_UNORM => PixelFormat::R8Unorm,
++                _ => return Err(p1596_storage_view_refused(desc.format)),
++            }
++            || self.texture_type() != TextureType::Type2D
++            || self.usage() != (TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE)
++        {
++            return Err(p1596_storage_view_refused(desc.format));
++        }
++        let view = binding_view(image.plan(), &self.0.record, desc, true)
++            .map_err(|refusal| view_error(call, refusal))?;
++        image.view_checked(&view, true)
++    }
++
+     /// The `VkImageView` a binding write of `call` needs of the texture: `desc` is the binding
+     /// plan's view, `storage` whether the write is a storage image's. Made at the first bind
+     /// that needs it, then kept with the image. Refused as `binding_view` refuses.
+--- a/crates/metal2vulkan-runtime/src/binding.rs
++++ b/crates/metal2vulkan-runtime/src/binding.rs
+@@ -485,6 +485,37 @@
+             (WriteSource::HeapEntry { .. }, _) => {
+                 return Err(internal("a heap entry outside the heap set"))
+             }
++            (WriteSource::Texture { slot, view }, vk::DescriptorType::STORAGE_IMAGE)
++                if slot.stage == Stage::Kernel && slot.index == 0
++                    && !device.compile_device().profile().images().storage_extended_formats
++                    && plan.variant.storage_images.get(slot).is_some_and(|choice| {
++                        use metal2vulkan::vk::Format;
++                        matches!(choice.vk_format, Format::R16_SFLOAT | Format::R8_UNORM)
++                            && choice.alias.is_none()
++                    }) =>
++            {
++                let texture = slot_texture(tables, *slot)
++                    .ok_or_else(|| internal("the plan binds an unbound typed-store slot"))?;
++                let matching = plan.variant.storage_images.get(slot)
++                    .is_some_and(|choice| choice.vk_format == view.format);
++                let raw = (if matching {
++                    texture.p1596_typed_store_view(call, view)
++                } else {
++                    Err(internal("P1596 typed store does not match the descriptor view"))
++                }).map_err(|error| {
++                    use metal2vulkan::p1596_format_trace as trace;
++                    let mut hit = trace::Hit::at(trace::TYPED_VIEW_REFUSED);
++                    hit.stage = 0;
++                    hit.slot = slot.index as i32;
++                    hit.access = 2;
++                    hit.vk_view = view.format.as_raw();
++                    hit.alias = 0;
++                    trace::push(hit);
++                    error
++                })?;
++                Info::Image(vk::DescriptorImageInfo::default().image_view(raw)
++                    .image_layout(vk::ImageLayout::GENERAL))
++            }
+             (WriteSource::HandleTable { bytes_len, .. }, _)
+                 if sampler_keys.contains(&(write.set, write.binding)) =>
+             {
+--- a/crates/metal2vulkan/src/p1596_format_trace.rs
++++ b/crates/metal2vulkan/src/p1596_format_trace.rs
+@@ -5,6 +5,7 @@
+ pub const ULONG: i32 = 2;
+ pub const REQUIRED_TYPE: i32 = 3;
+ pub const PROFILE_REFUSED: i32 = 4;
++pub const TYPED_VIEW_REFUSED: i32 = 5;
+ pub const UNKNOWN: i32 = -1;
+ pub const ROWS: usize = 4;
+
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -1633,15 +1633,9 @@
+     };
+     let bound = {
+         let mut state = core.command_buffer().state();
+-        binding::bind(
+-            call,
+-            &device,
+-            &mut state,
+-            &plan,
+-            &command,
+-            &bound_tables,
+-            None,
+-        )?
++        p1596_observe_settle(pipeline, tables.table, || {
++            binding::bind(call, &device, &mut state, &plan, &command, &bound_tables, None)
++        })?
+     };
+     let mut push = Vec::with_capacity(commands.regions.len());
+     for region in &commands.regions {
