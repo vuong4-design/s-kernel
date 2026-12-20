@@ -357,6 +357,73 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 }
 
 /*
+ * P1599 Option A: defer SpringBoard's boot-time PosterBoard prewarm XPC activity
+ * ("com.apple.springboard.posterboardupdate.prewarm", update == 0) until screen sleep.
+ *
+ * On iOS 16.5 (20F66), -[SBPosterBoardUpdateManager _criteriaForUpdate:] (unslid 0x1c4e2bd2c,
+ * encoding "@24@0:8q16") builds a mutable XPC criteria dictionary with RequireScreenSleep=false,
+ * AllowBattery=true, GracePeriod=300 for update == 0. On the S9 with the display awake, dasd
+ * fires prewarm ~297 s after registration, triggering a ~47 s, ~131 core-second, +9 C spike.
+ *
+ * Flipping XPC_ACTIVITY_REQUIRE_SCREEN_SLEEP ("RequireScreenSleep") to true for update == 0 only
+ * leaves overnight (update == 1), APP_CHANGE, wallpaper rendering, and PosterBoard untouched.
+ * iPhoneOS16.5.sdk omits <xpc/xpc.h> while libSystem.B.tbd exports all five symbols below.
+ */
+typedef void *hakios_xpc_object_t;
+typedef const void *hakios_xpc_type_t;
+extern const struct _xpc_type_s _xpc_type_dictionary;
+extern hakios_xpc_type_t xpc_get_type(hakios_xpc_object_t object);
+extern bool xpc_dictionary_get_bool(hakios_xpc_object_t xdict, const char *key);
+extern int64_t xpc_dictionary_get_int64(hakios_xpc_object_t xdict, const char *key);
+extern void xpc_dictionary_set_bool(hakios_xpc_object_t xdict, const char *key, bool value);
+
+#define P1599_SB_CRITERIA_UNSLID        0x1c4e2bd2cUL
+#define P1599_SB_CRITERIA_ENCODING      "@24@0:8q16"
+#define P1599_XPC_REQUIRE_SCREEN_SLEEP  "RequireScreenSleep"
+#define P1599_XPC_ALLOW_BATTERY         "AllowBattery"
+#define P1599_XPC_GRACE_PERIOD          "GracePeriod"
+
+static hakios_xpc_object_t (*original_poster_criteria)(id self, SEL selector, long update);
+
+static hakios_xpc_object_t
+poster_prewarm_criteria(id self, SEL selector, long update)
+{
+	hakios_xpc_object_t criteria = original_poster_criteria(self, selector, update);
+
+	if (update == 0 && criteria != NULL && xpc_get_type(criteria) == &_xpc_type_dictionary) {
+		bool before_sleep = xpc_dictionary_get_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP);
+		bool allow_battery = xpc_dictionary_get_bool(criteria, P1599_XPC_ALLOW_BATTERY);
+		int64_t grace = xpc_dictionary_get_int64(criteria, P1599_XPC_GRACE_PERIOD);
+		bool after_sleep;
+
+		xpc_dictionary_set_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP, true);
+		after_sleep = xpc_dictionary_get_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP);
+		say("hakios: p1599-poster-prewarm: update=0 RequireScreenSleep %d->%d AllowBattery=%d GracePeriod=%lld\n",
+		    before_sleep ? 1 : 0, after_sleep ? 1 : 0, allow_battery ? 1 : 0, (long long)grace);
+	}
+	return criteria;
+}
+
+static void
+poster_prewarm_sleep_hook(void)
+{
+	Class cls = objc_getClass("SBPosterBoardUpdateManager");
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("_criteriaForUpdate:")) : NULL;
+	const char *enc = method ? method_getTypeEncoding(method) : NULL;
+
+	if (enc == NULL || strcmp(enc, P1599_SB_CRITERIA_ENCODING) != 0) {
+		say("hakios: p1599-poster-prewarm: ABI mismatch (got \"%s\", expected \"%s\"); left alone\n",
+		    enc ? enc : "null", P1599_SB_CRITERIA_ENCODING);
+		return;
+	}
+	original_poster_criteria = (hakios_xpc_object_t (*)(id, SEL, long))replace_method(
+	    "SBPosterBoardUpdateManager", "_criteriaForUpdate:", P1599_SB_CRITERIA_UNSLID,
+	    (IMP)poster_prewarm_criteria);
+	say("hakios: p1599-poster-prewarm: hook %s (update=0 -> RequireScreenSleep=true)\n",
+	    original_poster_criteria ? "active" : "inactive");
+}
+
+/*
  * -[SBLockdownManager _setupActivationState] asks MobileActivation and keeps the answer in the
  * int at +8: 2 = activated, 1 = not, 3 = unknown; it stays 0 when there is no answer.
  */
@@ -3874,6 +3941,7 @@ hakios_springboard_init(void)
 	    (IMP)lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
+	poster_prewarm_sleep_hook();
 	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
 	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
 	/*
