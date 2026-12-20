@@ -113,6 +113,10 @@ void p1589_image_map(void){
     map_id=id;map_main=m.base;map_cache=(uintptr_t)cache;map_cache_size=cache_size;
     if(id)_dyld_register_func_for_add_image(p1589_added);
     if(cn>0 && (size_t)cn<sizeof(cache_line))(void)write(2,cache_line,(size_t)cn);
+#if defined(P1598_USERLAND_2C) && !defined(P1589_EMBEDDED)
+    extern void p1598_poster_trace_init(void);
+    p1598_poster_trace_init();
+#endif
 }
 #ifndef P1589_EMBEDDED
 __attribute__((constructor)) static void p1589_image_init(void){p1589_image_map();}

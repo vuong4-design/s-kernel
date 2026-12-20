@@ -534,7 +534,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				-o obj/libhakios.locationd.dylib src/inject_locationd.c
 		fi
 		if [ "$DEVICE" = starlte ]; then
-			$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.profiler.dylib -o obj/libhakios.profiler.dylib src/inject_profiler.c
+			if [ "${P1598_TRACE:-0}" = 1 ]; then
+				$DYN -O2 -fobjc-arc -DP1598_USERLAND_2C=1 -c -o obj/p1598_poster_trace.o src/p1598_poster_trace.m
+				$DYN -O2 -dynamiclib -lobjc -DP1598_USERLAND_2C=1 -install_name /redwood/lib/libhakios.profiler.dylib \
+					-o obj/libhakios.profiler.dylib src/inject_profiler.c obj/p1598_poster_trace.o
+				grep -aq 'p1598-cache:' obj/libhakios.profiler.dylib || { echo 'build.sh: missing P1598 userland 2C witness'; exit 1; }
+			else
+				$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.profiler.dylib -o obj/libhakios.profiler.dylib src/inject_profiler.c
+			fi
 		fi
 		# ... and inside bluetoothd, so that its iAP PTY cannot stop its stack (BT=1, src/inject_bluetoothd.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetoothd.dylib \
