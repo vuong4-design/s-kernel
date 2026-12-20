@@ -537,11 +537,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		if [ "$DEVICE" = starlte ]; then
 			if [ "${P1598_TRACE:-0}" = 1 ]; then
 				$DYN -O2 -fobjc-arc -DP1598_USERLAND_2C=1 -c -o obj/p1598_poster_trace.o src/p1598_poster_trace.m
-				$DYN -O2 -dynamiclib -lobjc -DP1598_USERLAND_2C=1 -install_name /redwood/lib/libhakios.profiler.dylib \
-					-o obj/libhakios.profiler.dylib src/inject_profiler.c obj/p1598_poster_trace.o
+				$DYN -O2 -dynamiclib -lobjc -DP1598_USERLAND_2C=1 -DP1600_POSTER_FRESHNESS=1 -install_name /redwood/lib/libhakios.profiler.dylib \
+					-o obj/libhakios.profiler.dylib src/inject_profiler.c src/p1600_poster_freshness.c obj/p1598_poster_trace.o
 				grep -aq 'p1598-cache:' obj/libhakios.profiler.dylib || { echo 'build.sh: missing P1598 userland 2C witness'; exit 1; }
+				grep -aq 'p1600-freshness:' obj/libhakios.profiler.dylib || { echo 'build.sh: missing P1600 poster freshness witness'; exit 1; }
 			else
-				$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.profiler.dylib -o obj/libhakios.profiler.dylib src/inject_profiler.c
+				$DYN -O2 -dynamiclib -lobjc -DP1600_POSTER_FRESHNESS=1 -install_name /redwood/lib/libhakios.profiler.dylib \
+					-o obj/libhakios.profiler.dylib src/inject_profiler.c src/p1600_poster_freshness.c
+				grep -aq 'p1600-freshness:' obj/libhakios.profiler.dylib || { echo 'build.sh: missing P1600 poster freshness witness'; exit 1; }
 			fi
 		fi
 		# ... and inside bluetoothd, so that its iAP PTY cannot stop its stack (BT=1, src/inject_bluetoothd.c)

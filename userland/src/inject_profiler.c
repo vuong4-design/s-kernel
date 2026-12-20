@@ -119,5 +119,11 @@ void p1589_image_map(void){
 #endif
 }
 #ifndef P1589_EMBEDDED
-__attribute__((constructor)) static void p1589_image_init(void){p1589_image_map();}
+__attribute__((constructor)) static void p1589_image_init(void){
+#if defined(P1600_POSTER_FRESHNESS) && !defined(P1589_EMBEDDED)
+    extern void p1600_poster_freshness_init(void);
+    p1600_poster_freshness_init();
+#endif
+    p1589_image_map();
+}
 #endif
