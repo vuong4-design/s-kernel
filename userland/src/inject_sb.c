@@ -357,31 +357,44 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 }
 
 /*
- * P1599 Option A: defer SpringBoard's boot-time PosterBoard prewarm XPC activity
- * ("com.apple.springboard.posterboardupdate.prewarm", update == 0) until screen sleep.
+ * P1599 Option A-v2: fully defer SpringBoard's boot-time PosterBoard prewarm XPC activity
+ * ("com.apple.springboard.posterboardupdate.prewarm", update == 0) out of the active screen-on
+ * boot window, matching overnight's proven 24 h idle-maintenance policy.
+ *
+ * CI #32 proved that setting RequireScreenSleep=true alone was overridden at t_reg + 300 s
+ * because update == 0 still carried Delay=0, GracePeriod=300, RunOnAppForeground=true,
+ * AllowBattery=true, Priority=Utility (whereas update == 1 overnight with Delay=86400,
+ * AllowBattery=false, RequireScreenSleep=true, no RunOnAppForeground never fired in 871 s).
  *
  * On iOS 16.5 (20F66), -[SBPosterBoardUpdateManager _criteriaForUpdate:] (unslid 0x1c4e2bd2c,
- * encoding "@24@0:8q16") builds a mutable XPC criteria dictionary with RequireScreenSleep=false,
- * AllowBattery=true, GracePeriod=300 for update == 0. On the S9 with the display awake, dasd
- * fires prewarm ~297 s after registration, triggering a ~47 s, ~131 core-second, +9 C spike.
- *
- * Flipping XPC_ACTIVITY_REQUIRE_SCREEN_SLEEP ("RequireScreenSleep") to true for update == 0 only
- * leaves overnight (update == 1), APP_CHANGE, wallpaper rendering, and PosterBoard untouched.
- * iPhoneOS16.5.sdk omits <xpc/xpc.h> while libSystem.B.tbd exports all five symbols below.
+ * encoding "@24@0:8q16") returns a mutable XPC dictionary. For update == 0 only, rewrite:
+ *   Delay=86400, GracePeriod=3600, RequireScreenSleep=true, RunOnAppForeground=false,
+ *   AllowBattery=false, Priority="Maintenance".
+ * Leaves overnight (update == 1), APP_CHANGE, wallpaper rendering, and PosterBoard untouched.
+ * iPhoneOS16.5.sdk omits <xpc/xpc.h> while libSystem.B.tbd exports all eight symbols below.
  */
 typedef void *hakios_xpc_object_t;
 typedef const void *hakios_xpc_type_t;
 extern const struct _xpc_type_s _xpc_type_dictionary;
 extern hakios_xpc_type_t xpc_get_type(hakios_xpc_object_t object);
 extern bool xpc_dictionary_get_bool(hakios_xpc_object_t xdict, const char *key);
-extern int64_t xpc_dictionary_get_int64(hakios_xpc_object_t xdict, const char *key);
 extern void xpc_dictionary_set_bool(hakios_xpc_object_t xdict, const char *key, bool value);
+extern int64_t xpc_dictionary_get_int64(hakios_xpc_object_t xdict, const char *key);
+extern void xpc_dictionary_set_int64(hakios_xpc_object_t xdict, const char *key, int64_t value);
+extern const char *xpc_dictionary_get_string(hakios_xpc_object_t xdict, const char *key);
+extern void xpc_dictionary_set_string(hakios_xpc_object_t xdict, const char *key, const char *string);
 
 #define P1599_SB_CRITERIA_UNSLID        0x1c4e2bd2cUL
 #define P1599_SB_CRITERIA_ENCODING      "@24@0:8q16"
-#define P1599_XPC_REQUIRE_SCREEN_SLEEP  "RequireScreenSleep"
-#define P1599_XPC_ALLOW_BATTERY         "AllowBattery"
+#define P1599_XPC_DELAY                 "Delay"
 #define P1599_XPC_GRACE_PERIOD          "GracePeriod"
+#define P1599_XPC_REQUIRE_SCREEN_SLEEP  "RequireScreenSleep"
+#define P1599_XPC_RUN_ON_APP_FG         "RunOnAppForeground"
+#define P1599_XPC_ALLOW_BATTERY         "AllowBattery"
+#define P1599_XPC_PRIORITY              "Priority"
+#define P1599_XPC_PRIORITY_MAINT        "Maintenance"
+#define P1599_PREWARM_DELAY_S           86400LL
+#define P1599_PREWARM_GRACE_S           3600LL
 
 static hakios_xpc_object_t (*original_poster_criteria)(id self, SEL selector, long update);
 
@@ -391,15 +404,37 @@ poster_prewarm_criteria(id self, SEL selector, long update)
 	hakios_xpc_object_t criteria = original_poster_criteria(self, selector, update);
 
 	if (update == 0 && criteria != NULL && xpc_get_type(criteria) == &_xpc_type_dictionary) {
+		int64_t before_delay = xpc_dictionary_get_int64(criteria, P1599_XPC_DELAY);
+		int64_t before_grace = xpc_dictionary_get_int64(criteria, P1599_XPC_GRACE_PERIOD);
 		bool before_sleep = xpc_dictionary_get_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP);
-		bool allow_battery = xpc_dictionary_get_bool(criteria, P1599_XPC_ALLOW_BATTERY);
-		int64_t grace = xpc_dictionary_get_int64(criteria, P1599_XPC_GRACE_PERIOD);
-		bool after_sleep;
+		bool before_fg = xpc_dictionary_get_bool(criteria, P1599_XPC_RUN_ON_APP_FG);
+		bool before_bat = xpc_dictionary_get_bool(criteria, P1599_XPC_ALLOW_BATTERY);
+		const char *before_prio = xpc_dictionary_get_string(criteria, P1599_XPC_PRIORITY);
+		int64_t after_delay, after_grace;
+		bool after_sleep, after_fg, after_bat;
+		const char *after_prio;
 
+		xpc_dictionary_set_int64(criteria, P1599_XPC_DELAY, P1599_PREWARM_DELAY_S);
+		xpc_dictionary_set_int64(criteria, P1599_XPC_GRACE_PERIOD, P1599_PREWARM_GRACE_S);
 		xpc_dictionary_set_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP, true);
+		xpc_dictionary_set_bool(criteria, P1599_XPC_RUN_ON_APP_FG, false);
+		xpc_dictionary_set_bool(criteria, P1599_XPC_ALLOW_BATTERY, false);
+		xpc_dictionary_set_string(criteria, P1599_XPC_PRIORITY, P1599_XPC_PRIORITY_MAINT);
+
+		after_delay = xpc_dictionary_get_int64(criteria, P1599_XPC_DELAY);
+		after_grace = xpc_dictionary_get_int64(criteria, P1599_XPC_GRACE_PERIOD);
 		after_sleep = xpc_dictionary_get_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP);
-		say("hakios: p1599-poster-prewarm: update=0 RequireScreenSleep %d->%d AllowBattery=%d GracePeriod=%lld\n",
-		    before_sleep ? 1 : 0, after_sleep ? 1 : 0, allow_battery ? 1 : 0, (long long)grace);
+		after_fg = xpc_dictionary_get_bool(criteria, P1599_XPC_RUN_ON_APP_FG);
+		after_bat = xpc_dictionary_get_bool(criteria, P1599_XPC_ALLOW_BATTERY);
+		after_prio = xpc_dictionary_get_string(criteria, P1599_XPC_PRIORITY);
+		say("hakios: p1599-poster-prewarm-v2: update=0 Delay %lld->%lld GracePeriod %lld->%lld "
+		    "RequireScreenSleep %d->%d RunOnAppForeground %d->%d AllowBattery %d->%d Priority %s->%s\n",
+		    (long long)before_delay, (long long)after_delay,
+		    (long long)before_grace, (long long)after_grace,
+		    before_sleep ? 1 : 0, after_sleep ? 1 : 0,
+		    before_fg ? 1 : 0, after_fg ? 1 : 0,
+		    before_bat ? 1 : 0, after_bat ? 1 : 0,
+		    before_prio ? before_prio : "none", after_prio ? after_prio : "none");
 	}
 	return criteria;
 }
@@ -412,14 +447,15 @@ poster_prewarm_sleep_hook(void)
 	const char *enc = method ? method_getTypeEncoding(method) : NULL;
 
 	if (enc == NULL || strcmp(enc, P1599_SB_CRITERIA_ENCODING) != 0) {
-		say("hakios: p1599-poster-prewarm: ABI mismatch (got \"%s\", expected \"%s\"); left alone\n",
+		say("hakios: p1599-poster-prewarm-v2: ABI mismatch (got \"%s\", expected \"%s\"); left alone\n",
 		    enc ? enc : "null", P1599_SB_CRITERIA_ENCODING);
 		return;
 	}
 	original_poster_criteria = (hakios_xpc_object_t (*)(id, SEL, long))replace_method(
 	    "SBPosterBoardUpdateManager", "_criteriaForUpdate:", P1599_SB_CRITERIA_UNSLID,
 	    (IMP)poster_prewarm_criteria);
-	say("hakios: p1599-poster-prewarm: hook %s (update=0 -> RequireScreenSleep=true)\n",
+	say("hakios: p1599-poster-prewarm-v2: hook %s "
+	    "(update=0 -> Delay=86400 GracePeriod=3600 RequireScreenSleep=1 RunOnAppForeground=0 AllowBattery=0 Priority=Maintenance)\n",
 	    original_poster_criteria ? "active" : "inactive");
 }
 

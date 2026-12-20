@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline contract verification for P1599 Option A (PosterBoard prewarm screen-sleep deferral).
+"""Offline contract verification for P1599 Option A-v2 (PosterBoard boot prewarm full deferral).
 
 Pure static + structural checks (zero device or simulator dependency).
 """
@@ -26,21 +26,31 @@ class TestP1599PosterPrewarmSleep(unittest.TestCase):
     def test_locked_ios165_address_and_abi(self):
         self.assertIn("#define P1599_SB_CRITERIA_UNSLID        0x1c4e2bd2cUL", self.sb_src)
         self.assertIn('#define P1599_SB_CRITERIA_ENCODING      "@24@0:8q16"', self.sb_src)
+        self.assertIn('#define P1599_XPC_DELAY                 "Delay"', self.sb_src)
+        self.assertIn('#define P1599_XPC_GRACE_PERIOD          "GracePeriod"', self.sb_src)
         self.assertIn('#define P1599_XPC_REQUIRE_SCREEN_SLEEP  "RequireScreenSleep"', self.sb_src)
-        self.assertIn('replace_method(', self.sb_src)
+        self.assertIn('#define P1599_XPC_RUN_ON_APP_FG         "RunOnAppForeground"', self.sb_src)
+        self.assertIn('#define P1599_XPC_ALLOW_BATTERY         "AllowBattery"', self.sb_src)
+        self.assertIn('#define P1599_XPC_PRIORITY              "Priority"', self.sb_src)
+        self.assertIn('#define P1599_XPC_PRIORITY_MAINT        "Maintenance"', self.sb_src)
+        self.assertIn("#define P1599_PREWARM_DELAY_S           86400LL", self.sb_src)
+        self.assertIn("#define P1599_PREWARM_GRACE_S           3600LL", self.sb_src)
         self.assertIn('"SBPosterBoardUpdateManager", "_criteriaForUpdate:", P1599_SB_CRITERIA_UNSLID', self.sb_src)
 
     def test_strict_update_zero_and_xpc_type_guard(self):
         m = re.search(r"poster_prewarm_criteria\([^)]*\)\s*\{(.*?)\n\}", self.sb_src, re.S)
         self.assertIsNotNone(m, "poster_prewarm_criteria() missing")
         body = m.group(1)
-        # Must call original IMP and guard update == 0 + non-NULL + _xpc_type_dictionary.
         self.assertIn("original_poster_criteria(self, selector, update)", body)
         self.assertIn("update == 0 && criteria != NULL && xpc_get_type(criteria) == &_xpc_type_dictionary", body)
+        self.assertIn("xpc_dictionary_set_int64(criteria, P1599_XPC_DELAY, P1599_PREWARM_DELAY_S)", body)
+        self.assertIn("xpc_dictionary_set_int64(criteria, P1599_XPC_GRACE_PERIOD, P1599_PREWARM_GRACE_S)", body)
         self.assertIn("xpc_dictionary_set_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP, true)", body)
-        self.assertIn("p1599-poster-prewarm: update=0 RequireScreenSleep %d->%d AllowBattery=%d GracePeriod=%lld", body)
-        # Must NOT touch AllowBattery, overnight (update != 0), or retain/release ownership.
-        self.assertNotIn("xpc_dictionary_set_bool(criteria, P1599_XPC_ALLOW_BATTERY", body)
+        self.assertIn("xpc_dictionary_set_bool(criteria, P1599_XPC_RUN_ON_APP_FG, false)", body)
+        self.assertIn("xpc_dictionary_set_bool(criteria, P1599_XPC_ALLOW_BATTERY, false)", body)
+        self.assertIn("xpc_dictionary_set_string(criteria, P1599_XPC_PRIORITY, P1599_XPC_PRIORITY_MAINT)", body)
+        self.assertIn("p1599-poster-prewarm-v2: update=0", body)
+        # Never touch retain/release ownership.
         self.assertNotIn("xpc_release", body)
         self.assertNotIn("xpc_retain", body)
 
@@ -60,9 +70,8 @@ class TestP1599PosterPrewarmSleep(unittest.TestCase):
         body = m.group(1)
         self.assertIn("method_getTypeEncoding(method)", body)
         self.assertIn("strcmp(enc, P1599_SB_CRITERIA_ENCODING) != 0", body)
-        self.assertIn("p1599-poster-prewarm: hook %s (update=0 -> RequireScreenSleep=true)", body)
-        # Build script must enforce witness string in libhakios.sb.dylib.
-        self.assertIn("grep -aq 'p1599-poster-prewarm:' obj/libhakios.sb.dylib", self.build_src)
+        self.assertIn("p1599-poster-prewarm-v2: hook %s", body)
+        self.assertIn("grep -aq 'p1599-poster-prewarm-v2:' obj/libhakios.sb.dylib", self.build_src)
         if shutil.which("bash") and sys.platform != "win32":
             r = subprocess.run(["bash", "-n", str(BUILD_SH)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -75,7 +84,6 @@ class TestP1599PosterPrewarmSleep(unittest.TestCase):
         p1599_code = m1.group(1) + "\n" + m2.group(1)
         for forbidden in ("mprotect(", "vm_protect(", "mach_vm_protect(", "fishhook", "rebind_symbols"):
             self.assertNotIn(forbidden, p1599_code)
-        # Neither dylib may reference iOS 16.5-missing objc_storeWeakOrNil.
         self.assertNotIn("objc_storeWeakOrNil", self.sb_src)
         self.assertNotIn("objc_storeWeakOrNil", self.trace_src)
 
