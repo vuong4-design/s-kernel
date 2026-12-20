@@ -74,6 +74,7 @@
 #include "hakios.p1546_policy.h"
 #include "hakios.p1547_policy.h"
 #include "hakios.p1596_gpu_shadow.h"
+#include "hakios.p1597_gpu_idle.h"
 #include "hakios.p122_diag.h" /* pure read-only latency histogram and mode guards */
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -2699,7 +2700,10 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs,u
         if(wake_end>=wake_begin)absolutetime_to_nanoseconds(wake_end-wake_begin,&wake_ns);
         /* Short OFF or slow wake raises hysteresis. Only repeated long
          * OFF with a fast wake permits the modest 8s experiment. */
-        unsigned next=p1542_grace_next(&p1542_gpu_long_streak,off_ns,wake_ns);
+        uint64_t gpu_wake_ns=g3d_lab_last_wake_us?g3d_lab_last_wake_us*1000ULL:wake_ns;
+        unsigned next=p1596_gpu_shadow_profile
+            ?p1597_gpu_grace_next(&p1542_gpu_long_streak,off_ns,gpu_wake_ns,wake_ns)
+            :p1542_grace_next(&p1542_gpu_long_streak,off_ns,wake_ns);
         __atomic_store_n(&p1542_gpu_grace,next,__ATOMIC_RELEASE);
         hakios_p1542_present_arm(p1547_present_ticket(p1539_gpu_jobs));
         if (p1596_gpu_shadow_profile) {

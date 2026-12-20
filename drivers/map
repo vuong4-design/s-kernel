@@ -48,6 +48,7 @@ gpu/mali bsd/dev/hakios.mali_lab_policy.h
 gpu/mali bsd/dev/hakios.p122_diag.h
 gpu/mali bsd/dev/hakios.mali_lab.h
 gpu/mali bsd/dev/hakios.p1596_gpu_shadow.h
+gpu/mali bsd/dev/hakios.p1597_gpu_idle.h
 gpu/mali bsd/dev/hakios.p7_gpu_lab.h
 gpu/mali bsd/dev/hakios.p5_lab.h
 gpu/mali iokit/Kernel/hakios.mali.cpp

@@ -87,8 +87,12 @@ static void p1547_gpu_admit_locked(uint64_t now){
         uint64_t ns=0;absolutetime_to_nanoseconds(p1539_gpu_end-p1539_gpu_start,&ns);
         p1547_gpu_spent_ms+=(ns+999999u)/1000000u;
         p1547_gpu_gates+=p1538_gpu_off_delta;p1547_gpu_off_ms+=p1539_gpu_off_ns/1000000u;
-        p1547_gpu_last_clean=p1547_gpu_clean(p1537_gpu_result,g3d_lab_fault || last_failure.count || g3d_lab_wake_failed,p1537_gpu_wake_failed,
-            p1539_gpu_forced,p1538_gpu_off_delta,p1539_gpu_jobs);
+        unsigned fault_any=g3d_lab_fault || last_failure.count || g3d_lab_wake_failed;
+        p1547_gpu_last_clean=p1596_gpu_shadow_profile
+            ?p1597_gpu_clean(p1537_gpu_result,p1539_gpu_stop,fault_any,p1537_gpu_wake_failed,
+                p1539_gpu_forced,p1538_gpu_off_delta,p1539_gpu_jobs)
+            :p1547_gpu_clean(p1537_gpu_result,fault_any,p1537_gpu_wake_failed,
+                p1539_gpu_forced,p1538_gpu_off_delta,p1539_gpu_jobs);
         p1547_gpu_accounted_end=p1539_gpu_end;p1546_gpu_streak=0;
         say("p1547-gpu-close: sessions=%u stop=%u mask=%u clean=%u spent_ms=%llu gates=%u off_ms=%llu\n",
             p1547_gpu_sessions,p1539_gpu_stop,p1547_gpu_stop_mask,p1547_gpu_last_clean,
@@ -97,7 +101,9 @@ static void p1547_gpu_admit_locked(uint64_t now){
     if(p1537_gpu_active || last_failure.count || g3d_lab_wake_failed || g3d_lab_fault ||
        (!p1547_gpu_sessions && (p1537_gpu_used || p1539_gpu_used)))return;
     uint64_t since=p1547_gpu_accounted_end?g3d_lab_age_ms(now,p1547_gpu_accounted_end):0;
-    unsigned seconds=p1547_gpu_plan(p1547_gpu_spent_ms,p1547_gpu_gates,p1547_gpu_sessions,p1539_gpu_stop,p1547_gpu_last_clean,since);
+    unsigned seconds=p1596_gpu_shadow_profile
+        ?p1597_gpu_plan(p1547_gpu_spent_ms,p1547_gpu_gates,p1547_gpu_sessions,p1539_gpu_stop,p1547_gpu_last_clean,since)
+        :p1547_gpu_plan(p1547_gpu_spent_ms,p1547_gpu_gates,p1547_gpu_sessions,p1539_gpu_stop,p1547_gpu_last_clean,since);
     bool ready=seconds && hakios_p1546_ready() && hakios_p152_ready() &&
         __atomic_load_n(&g3d_lab_monitor_started,__ATOMIC_ACQUIRE) &&
         p1547_gpu_ready_locked(now,p1547_gpu_sessions!=0);
@@ -107,7 +113,8 @@ static void p1547_gpu_admit_locked(uint64_t now){
         p1547_gpu_ticket_base=p1547_gpu_gates;
         p1539_gpu_begin_locked(seconds,true,now);
         p1542_gpu_present_last=p1547_gpu_ticket_base;
-        p1539_gpu_limit=P1547_GPU_MAX_GATES-p1547_gpu_gates;
+        if(p1596_gpu_shadow_profile)p1539_gpu_limit=p1597_gpu_gate_limit(p1547_gpu_gates);
+        else p1539_gpu_limit=P1547_GPU_MAX_GATES-p1547_gpu_gates;
         say("p1547-gpu-auto: session=%u seconds=%u gates=%u spent_ms=%llu scope=remaining_boot_budget\n",
             p1547_gpu_sessions,seconds,p1539_gpu_limit,(unsigned long long)p1547_gpu_spent_ms);
     }
