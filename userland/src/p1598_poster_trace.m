@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "p1598_trace_contract.h"
 
 /* Locked iOS 16.5 (20F66) Mach-O LC_UUIDs (verified against dyld_shared_cache_arm64). */
 static const uint8_t UUID_SPRINGBOARD[16] = {
@@ -51,18 +52,12 @@ static const uint8_t UUID_COREFOUNDATION[16] = {
 #define P1598_SB_CHECKIN_RET_OFF  0x42b1ccULL
 #define P1598_SB_RUN_RET_OFF      0x42b1f0ULL
 
-/* Per-burst bounded log budget so early boot never starves the 340-390s Poster burst. */
-#define P1598_BURST_CAP           128u
-#define P1598_GLOBAL_CAP          1024u
-#define P1598_QUIET_GAP_NS        5000000000ULL
-
+/*
+ * Four ceilings under the original cap, leaving rooms for end-of-operation
+ * witnesses even when high-rate detail has been suppressed.
+ */
 static os_unfair_lock g_budget_lock = OS_UNFAIR_LOCK_INIT;
-static uint64_t g_last_ns = 0;
-static uint32_t g_burst_id = 0;
-static uint32_t g_burst_used = 0;
-static uint32_t g_total_used = 0;
-static uint32_t g_burst_dropped = 0;
-static uint32_t g_global_dropped = 0;
+static struct p1598_budget g_budget;
 static mach_timebase_info_data_t g_tb = { 0, 0 };
 static int g_pid = 0;
 static uint32_t g_inited = 0;
@@ -80,43 +75,52 @@ p1598_ticks_to_ns(uint64_t ticks)
     return (ticks / g_tb.denom) * g_tb.numer + ((ticks % g_tb.denom) * g_tb.numer) / g_tb.denom;
 }
 
+static enum p1598_rank
+p1598_rank_of(const char *tag, const char *fmt)
+{
+    if (!strcmp(tag, "p1598-init:") ||
+        strstr(fmt, "side=srv op=recv") || strstr(fmt, "side=srv op=reply") ||
+        strstr(fmt, "side=cli op=send") || strstr(fmt, "side=cli op=done") ||
+        strstr(fmt, "op=ds_exec ") || strstr(fmt, "op=ds_done ") ||
+        strstr(fmt, "op=ds_refresh_summary ")) return P1598_BOUNDARY;
+    if (strstr(fmt, "milestone=FINISH_RETURN")) return P1598_SNAPSHOT_TERMINAL;
+    if (strstr(fmt, "op=execute ") || strstr(fmt, "op=builder_return ") ||
+        strstr(fmt, "op=enqueue ") ||
+        strstr(fmt, "milestone=EXTENSION_LAUNCH_REQUESTED") ||
+        strstr(fmt, "milestone=SCENE_OBSERVED") ||
+        strstr(fmt, "milestone=RENDER_CALLBACK_RETURNED") ||
+        strstr(fmt, "milestone=FINISH_ENTER") ||
+        strstr(fmt, "milestone=CACHE_WRITE_RESULT")) return P1598_CAUSAL;
+    return P1598_ROUTINE;
+}
+
 static bool
-p1598_budget_take(uint64_t now_ticks, uint32_t *bid_out, uint32_t *bdrop_out, uint32_t *gdrop_out)
+p1598_budget_take(uint64_t now_ticks, enum p1598_rank rank, uint32_t *bid_out,
+                  uint32_t *bdrop_out, uint32_t *gdrop_out)
 {
     uint64_t now_ns = p1598_ticks_to_ns(now_ticks);
-    bool allow = false;
     os_unfair_lock_lock(&g_budget_lock);
-    if (g_last_ns == 0 || (now_ns >= g_last_ns && (now_ns - g_last_ns) >= P1598_QUIET_GAP_NS)) {
-        g_burst_id++;
-        g_burst_used = 0;
-    }
-    g_last_ns = now_ns;
-    if (g_total_used >= P1598_GLOBAL_CAP) {
-        g_global_dropped++;
-    } else if (g_burst_used >= P1598_BURST_CAP) {
-        g_burst_dropped++;
-    } else {
-        g_burst_used++;
-        g_total_used++;
-        allow = true;
-    }
-    *bid_out = g_burst_id;
-    *bdrop_out = g_burst_dropped;
-    *gdrop_out = g_global_dropped;
+    bool allow = p1598_budget_step(&g_budget, now_ns, rank);
+    *bid_out = g_budget.burst_id;
+    *bdrop_out = g_budget.burst_dropped;
+    *gdrop_out = g_budget.global_dropped;
     os_unfair_lock_unlock(&g_budget_lock);
     return allow;
 }
+
+static void p1598_emit(const char *tag, uint64_t at, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 
 static void
 p1598_emit(const char *tag, uint64_t at, const char *fmt, ...)
 {
     uint32_t bid = 0, bdrop = 0, gdrop = 0;
-    if (!p1598_budget_take(at, &bid, &bdrop, &gdrop)) {
+    if (!p1598_budget_take(at, p1598_rank_of(tag, fmt), &bid, &bdrop, &gdrop)) {
         return;
     }
     char buf[384];
-    int n = snprintf(buf, sizeof(buf), "%s pid=%d at=%llu burst=%u ",
-                     tag, g_pid, (unsigned long long)at, bid);
+    int n = snprintf(buf, sizeof(buf), "%s pid=%d at=%llu burst=%u trace_contract=%u ",
+                     tag, g_pid, (unsigned long long)at, bid, P1598_TRACE_CONTRACT);
     if (n <= 0 || (size_t)n >= sizeof(buf)) {
         return;
     }
@@ -129,7 +133,7 @@ p1598_emit(const char *tag, uint64_t at, const char *fmt, ...)
     }
     size_t len = (size_t)n + (size_t)m;
     if (len >= sizeof(buf) - 36) {
-        len = sizeof(buf) - 36;
+        return; /* A truncated association row would be worse than no row. */
     }
     if (bdrop || gdrop) {
         int d = snprintf(buf + len, sizeof(buf) - len, " bdrop=%u gdrop=%u", bdrop, gdrop);
@@ -557,6 +561,23 @@ static IMP g_orig_snap_finish = NULL;
 static uint32_t g_srv_seq = 0;
 static uint32_t g_ds_seq = 0;
 static uint32_t g_req_seq = 0;
+static uint32_t g_build_seq = 0;
+static _Thread_local uint32_t tls_pb_srv_seq = 0;
+struct p1598_ds_ctx;
+static _Thread_local struct p1598_ds_ctx *tls_pb_ds = NULL;
+
+static const char *
+p1598_srv_assoc(uint32_t seq)
+{
+    return seq ? "SYNC_RECEIVER_CONTEXT" : "UNKNOWN";
+}
+
+static const char *
+p1598_ds_assoc(uint32_t seq)
+{
+    return seq ? "SYNC_DATASTORE_CONTEXT" : "UNKNOWN";
+}
+
 static bool g_bs_ctx_verified = false;
 static bool g_req_getters_verified = false;
 static bool g_fb_content_verified = false;
@@ -588,21 +609,32 @@ p1598_srv_err_wrap(void *self, SEL _cmd, IMP orig_imp, const char *sel_tag, void
     p1598_emit("p1598-xpc:", mach_absolute_time(),
                "side=srv op=recv srv_seq=%u remote_pid=%d remote=%s sel=%s",
                cap_srv, rpid, rbundle, sel_tag);
+    /* This context is only the synchronous execution of the real receiver.
+     * A later callback logs cap_srv but does not re-enter this TLS scope. */
+    uint32_t saved_srv = tls_pb_srv_seq;
+    tls_pb_srv_seq = cap_srv;
     if (!raw_comp) {
         ((void (*)(void *, SEL, void *))orig_imp)(self, _cmd, NULL);
-        return;
+    } else {
+        p1598_err_blk_t orig_comp = (__bridge p1598_err_blk_t)raw_comp;
+        p1598_err_blk_t wrap_comp = ^(id err) {
+            char dom[48];
+            int64_t code = 0;
+            p1598_nserr_extract((__bridge void *)err, dom, sizeof(dom), &code);
+            p1598_emit("p1598-xpc:", mach_absolute_time(),
+                       "side=srv op=reply srv_seq=%u sel=%s err_dom=%s err_code=%lld",
+                       cap_srv, sel_tag, dom, (long long)code);
+            uint32_t ambient_srv = tls_pb_srv_seq;
+            struct p1598_ds_ctx *ambient_ds = tls_pb_ds;
+            tls_pb_srv_seq = 0;
+            tls_pb_ds = NULL;
+            orig_comp(err);
+            tls_pb_ds = ambient_ds;
+            tls_pb_srv_seq = ambient_srv;
+        };
+        ((void (*)(void *, SEL, void *))orig_imp)(self, _cmd, (__bridge void *)wrap_comp);
     }
-    p1598_err_blk_t orig_comp = (__bridge p1598_err_blk_t)raw_comp;
-    p1598_err_blk_t wrap_comp = ^(id err) {
-        char dom[48];
-        int64_t code = 0;
-        p1598_nserr_extract((__bridge void *)err, dom, sizeof(dom), &code);
-        p1598_emit("p1598-xpc:", mach_absolute_time(),
-                   "side=srv op=reply srv_seq=%u sel=%s err_dom=%s err_code=%lld",
-                   cap_srv, sel_tag, dom, (long long)code);
-        orig_comp(err);
-    };
-    ((void (*)(void *, SEL, void *))orig_imp)(self, _cmd, (__bridge void *)wrap_comp);
+    tls_pb_srv_seq = saved_srv;
 }
 
 static void
@@ -699,22 +731,41 @@ p1598_srv_refresh_snap(void *self, SEL _cmd, void *uuid_obj, void *raw_comp)
     ((void (*)(void *, SEL, void *, void *))g_orig_srv_refresh_snap)(self, _cmd, uuid_obj, (__bridge void *)wrap_comp);
 }
 
-/* Freshness gate (synchronous TLS inside executeUpdate: + captured completion). */
-static _Thread_local uint32_t tls_pb_ds_seq = 0;
+/* TLS points only at the synchronously executing datastore entry.
+ * Only the explicitly wrapped completion block can carry these numeric IDs
+ * beyond it. No inferred context is installed on that completion queue. */
+struct p1598_ds_ctx {
+    uint32_t ds_seq, srv_seq, refresh_yes, refresh_no, refresh_no_persistent;
+    uint32_t refresh_strategy, refresh_other, fresh_yes, fresh_no;
+};
+
+static struct p1598_lineage
+p1598_current_ds(void)
+{
+    struct p1598_lineage out = {0};
+    if (tls_pb_ds) {
+        out.ds_seq = tls_pb_ds->ds_seq;
+        out.srv_seq = tls_pb_ds->srv_seq;
+    }
+    return out;
+}
 
 static void
 p1598_ds_exec_update(void *self, SEL _cmd, void *reason_str, int64_t strategy,
                      uint64_t gallery_opts, int64_t power_reason, void *raw_comp)
 {
-    uint32_t cap_ds = __atomic_add_fetch(&g_ds_seq, 1, __ATOMIC_RELAXED);
+    const uint32_t cap_ds = __atomic_add_fetch(&g_ds_seq, 1, __ATOMIC_RELAXED);
+    const uint32_t cap_srv = tls_pb_srv_seq;
+    struct p1598_ds_ctx ctx = {.ds_seq=cap_ds, .srv_seq=cap_srv};
     char rsn[40];
     p1598_nsstr_copy(rsn, sizeof(rsn), reason_str);
     p1598_emit("p1598-cache:", mach_absolute_time(),
-               "op=ds_exec ds_seq=%u reason=%s strategy=%lld gallery=%llu power=%lld",
-               cap_ds, rsn, (long long)strategy, (unsigned long long)gallery_opts, (long long)power_reason);
+               "op=ds_exec ds_seq=%u srv_seq=%u srv_assoc=%s reason=%s strategy=%lld gallery=%llu power=%lld",
+               cap_ds, cap_srv, p1598_srv_assoc(cap_srv), rsn, (long long)strategy,
+               (unsigned long long)gallery_opts, (long long)power_reason);
 
-    uint32_t prev = tls_pb_ds_seq;
-    tls_pb_ds_seq = cap_ds;
+    struct p1598_ds_ctx *prev = tls_pb_ds;
+    tls_pb_ds = &ctx;
     if (!raw_comp) {
         ((void (*)(void *, SEL, void *, int64_t, uint64_t, int64_t, void *))g_orig_ds_exec_update)(
             self, _cmd, reason_str, strategy, gallery_opts, power_reason, NULL);
@@ -725,24 +776,34 @@ p1598_ds_exec_update(void *self, SEL _cmd, void *reason_str, int64_t strategy,
             int64_t code = 0;
             p1598_nserr_extract((__bridge void *)err, dom, sizeof(dom), &code);
             p1598_emit("p1598-cache:", mach_absolute_time(),
-                       "op=ds_done ds_seq=%u err_dom=%s err_code=%lld",
-                       cap_ds, dom, (long long)code);
+                       "op=ds_done ds_seq=%u srv_seq=%u srv_assoc=%s err_dom=%s err_code=%lld",
+                       cap_ds, cap_srv, p1598_srv_assoc(cap_srv), dom, (long long)code);
+            uint32_t ambient_srv = tls_pb_srv_seq;
+            struct p1598_ds_ctx *ambient_ds = tls_pb_ds;
+            tls_pb_srv_seq = 0;
+            tls_pb_ds = NULL;
             orig_comp(err);
+            tls_pb_ds = ambient_ds;
+            tls_pb_srv_seq = ambient_srv;
         };
         ((void (*)(void *, SEL, void *, int64_t, uint64_t, int64_t, void *))g_orig_ds_exec_update)(
             self, _cmd, reason_str, strategy, gallery_opts, power_reason, (__bridge void *)wrap_comp);
     }
-    tls_pb_ds_seq = prev;
+    tls_pb_ds = prev;
+    p1598_emit("p1598-cache:", mach_absolute_time(),
+               "op=ds_refresh_summary ds_seq=%u srv_seq=%u srv_assoc=%s refresh_yes=%u refresh_no=%u "
+               "refresh_no_persistent=%u refresh_strategy=%u refresh_other=%u fresh_yes=%u fresh_no=%u scope=SYNC_CALL_ONLY",
+               cap_ds, cap_srv, p1598_srv_assoc(cap_srv), ctx.refresh_yes, ctx.refresh_no,
+               ctx.refresh_no_persistent, ctx.refresh_strategy, ctx.refresh_other, ctx.fresh_yes, ctx.fresh_no);
 }
 
 static uint8_t
 p1598_fresh_is_fresh(void *self, SEL _cmd)
 {
     uint8_t ret = ((uint8_t (*)(void *, SEL))g_orig_fresh_is_fresh)(self, _cmd);
-    if (tls_pb_ds_seq != 0) {
-        p1598_emit("p1598-cache:", mach_absolute_time(),
-                   "op=freshness ds_seq=%u is_fresh=%u bucket=%s",
-                   tls_pb_ds_seq, (unsigned)(ret != 0), ret ? "FRESH_SKIP" : "STALE_PROCEED");
+    if (tls_pb_ds) {
+        if (ret) tls_pb_ds->fresh_yes++;
+        else tls_pb_ds->fresh_no++;
     }
     return ret;
 }
@@ -751,12 +812,16 @@ static void *
 p1598_refresh_state_init(void *self, SEL _cmd, uint8_t needs, void *reason)
 {
     void *ret = ((void *(*)(void *, SEL, uint8_t, void *))g_orig_refresh_state_init)(self, _cmd, needs, reason);
-    if (tls_pb_ds_seq != 0) {
-        char rsn[48];
-        p1598_nsstr_copy(rsn, sizeof(rsn), reason);
-        p1598_emit("p1598-cache:", mach_absolute_time(),
-                   "op=refresh_state ds_seq=%u needs=%u reason=%s",
-                   tls_pb_ds_seq, (unsigned)(needs != 0), rsn);
+    if (tls_pb_ds) {
+        if (!needs) tls_pb_ds->refresh_no++;
+        else {
+            char rsn[48];
+            p1598_nsstr_copy(rsn, sizeof(rsn), reason);
+            tls_pb_ds->refresh_yes++;
+            if (!strncmp(rsn, "No_persistent_identifier", 24)) tls_pb_ds->refresh_no_persistent++;
+            else if (!strncmp(rsn, "refreshStrategy_is_PBFDescriptorRefreshStrategy", 46)) tls_pb_ds->refresh_strategy++;
+            else tls_pb_ds->refresh_other++;
+        }
     }
     return ret;
 }
@@ -765,11 +830,6 @@ p1598_refresh_state_init(void *self, SEL _cmd, uint8_t needs, void *reason)
 struct p1598_cache_tls {
     uint32_t in_fulfilled;
     uint32_t in_exists;
-    uint32_t in_enqueue;
-    uint32_t enqueue_built_snap;
-    uint32_t enqueue_fulfilled_seen;
-    uint32_t enqueue_fulfilled_val;
-    uint32_t enqueue_req_seq;
     uint32_t exists_calls;
     uint32_t exists_yes;
     const void *req_obj;
@@ -785,6 +845,52 @@ struct p1598_cache_tls {
 };
 
 static _Thread_local struct p1598_cache_tls tls_cache;
+
+struct p1598_enqueue_ctx {
+    const void *request; /* only inside the exact synchronous call */
+    struct p1598_lineage ids;
+    uint32_t fulfilled_seen, fulfilled_true, builder_entered, builder_nonnull;
+};
+static _Thread_local struct p1598_enqueue_ctx *tls_enqueue = NULL;
+
+static struct p1598_enqueue_ctx *
+p1598_same_enqueue(const void *req)
+{
+    return req && tls_enqueue && tls_enqueue->request == req ? tls_enqueue : NULL;
+}
+
+static struct p1598_lineage
+p1598_enter_request(const struct p1598_enqueue_ctx *same)
+{
+    if (same) return same->ids;
+    struct p1598_lineage ids = p1598_current_ds();
+    ids.req_seq = __atomic_add_fetch(&g_req_seq, 1, __ATOMIC_RELAXED);
+    return ids;
+}
+
+static const char *
+p1598_req_assoc(const struct p1598_enqueue_ctx *same)
+{
+    return same ? "SYNC_ENQUEUE_REQUEST" : "STANDALONE_CALL";
+}
+
+struct p1598_snap_meta {
+    uint32_t snap;
+    struct p1598_snapshot_binding binding;
+};
+static struct p1598_snap_meta
+p1598_snapshot_visit(void *self, const struct p1598_lineage *claim);
+
+static const char *
+p1598_snap_assoc(enum p1598_snapshot_assoc assoc)
+{
+    switch (assoc) {
+    case P1598_SNAP_BUILDER: return "BUILDER_RETURN_OBJECT";
+    case P1598_SNAP_CONFLICT: return "CONFLICT";
+    default: return "UNKNOWN";
+    }
+}
+
 
 static uint8_t
 p1598_req_load_cache(void *self, SEL _cmd)
@@ -844,12 +950,11 @@ p1598_coord_exists(void *self, SEL _cmd, void *def, void *props)
 static uint8_t
 p1598_mgr_fulfilled(void *self, SEL _cmd, void *req)
 {
-    uint32_t seq = __atomic_add_fetch(&g_req_seq, 1, __ATOMIC_RELAXED);
+    struct p1598_enqueue_ctx *same = p1598_same_enqueue(req);
+    struct p1598_lineage ids = p1598_enter_request(same);
     struct p1598_cache_tls saved = tls_cache;
-    uint32_t in_enq = saved.in_enqueue;
     memset(&tls_cache, 0, sizeof(tls_cache));
     tls_cache.in_fulfilled = 1;
-    tls_cache.in_enqueue = in_enq;
     tls_cache.req_obj = req;
     tls_cache.load_cache = 2; /* unknown unless this request's original getter was observed */
     snprintf(tls_cache.reach_err_dom, sizeof(tls_cache.reach_err_dom), "none");
@@ -877,18 +982,19 @@ p1598_mgr_fulfilled(void *self, SEL _cmd, void *req)
     }
 
     p1598_emit("p1598-cache:", mach_absolute_time(),
-               "op=fulfilled req_seq=%u prov=UNKNOWN intent=0 power=0 lfc=%u ok=%u bucket=%s "
-                "ex=%u/%u rerr=unknown reach=%u/%u fetch=%u/%u err_dom=%s err_code=%lld",
-                seq, (unsigned)tls_cache.load_cache, (unsigned)(ret != 0), bucket,
-                tls_cache.exists_yes, tls_cache.exists_calls,
+               "op=fulfilled req_seq=%u ds_seq=%u srv_seq=%u req_assoc=%s ds_assoc=%s srv_assoc=%s "
+               "lfc=%u ok=%u bucket=%s ex=%u/%u rerr=unknown reach=%u/%u fetch=%u/%u err_dom=%s err_code=%lld",
+               ids.req_seq, ids.ds_seq, ids.srv_seq, p1598_req_assoc(same),
+               p1598_ds_assoc(ids.ds_seq), p1598_srv_assoc(ids.srv_seq),
+               (unsigned)tls_cache.load_cache, (unsigned)(ret != 0), bucket,
+               tls_cache.exists_yes, tls_cache.exists_calls,
                tls_cache.reach_false, tls_cache.reach_obs,
                tls_cache.fetch_fail, tls_cache.fetch_obs, ed, (long long)ec);
 
     tls_cache = saved;
-    if (tls_cache.in_enqueue) {
-        tls_cache.enqueue_fulfilled_seen = 1;
-        tls_cache.enqueue_fulfilled_val = (ret != 0) ? 1u : 0u;
-        tls_cache.enqueue_req_seq = seq;
+    if (same) {
+        same->fulfilled_seen++;
+        if (ret) same->fulfilled_true++;
     }
     return ret;
 }
@@ -896,167 +1002,257 @@ p1598_mgr_fulfilled(void *self, SEL _cmd, void *req)
 static void *
 p1598_mgr_build_snap(void *self, SEL _cmd, void *req, uint64_t attempt)
 {
-    if (tls_cache.in_enqueue) {
-        tls_cache.enqueue_built_snap = 1;
-    }
-    return ((void *(*)(void *, SEL, void *, uint64_t))g_orig_mgr_build_snap)(self, _cmd, req, attempt);
+    struct p1598_enqueue_ctx *same = p1598_same_enqueue(req);
+    struct p1598_lineage ids = p1598_enter_request(same);
+    uint32_t build_seq = __atomic_add_fetch(&g_build_seq, 1, __ATOMIC_RELAXED);
+    if (same) same->builder_entered++;
+    p1598_emit("p1598-cache:", mach_absolute_time(),
+               "op=builder_enter build_seq=%u req_seq=%u ds_seq=%u srv_seq=%u req_assoc=%s ds_assoc=%s srv_assoc=%s",
+               build_seq, ids.req_seq, ids.ds_seq, ids.srv_seq, p1598_req_assoc(same),
+               p1598_ds_assoc(ids.ds_seq), p1598_srv_assoc(ids.srv_seq));
+    void *ret = ((void *(*)(void *, SEL, void *, uint64_t))g_orig_mgr_build_snap)(self, _cmd, req, attempt);
+    if (same && ret) same->builder_nonnull++;
+    struct p1598_snap_meta meta = p1598_snapshot_visit(ret, req ? &ids : NULL);
+    p1598_emit("p1598-cache:", mach_absolute_time(),
+               "op=builder_return build_seq=%u req_seq=%u ds_seq=%u srv_seq=%u req_assoc=%s ds_assoc=%s srv_assoc=%s "
+               "nonnull=%u snap=%u snap_assoc=%s",
+               build_seq, ids.req_seq, ids.ds_seq, ids.srv_seq, p1598_req_assoc(same),
+               p1598_ds_assoc(ids.ds_seq), p1598_srv_assoc(ids.srv_seq), ret ? 1u : 0u,
+               meta.snap, req ? p1598_snap_assoc(meta.binding.assoc) : "UNKNOWN");
+    return ret;
 }
 
 static void
 p1598_mgr_enqueue(void *self, SEL _cmd, void *req, uint64_t prio, void *comp)
 {
-    uint32_t prev_enq = tls_cache.in_enqueue;
-    uint32_t prev_built = tls_cache.enqueue_built_snap;
-    uint32_t prev_fseen = tls_cache.enqueue_fulfilled_seen;
-    uint32_t prev_fval = tls_cache.enqueue_fulfilled_val;
-    uint32_t prev_rseq = tls_cache.enqueue_req_seq;
-    tls_cache.in_enqueue = 1;
-    tls_cache.enqueue_built_snap = 0;
-    tls_cache.enqueue_fulfilled_seen = 0;
-    tls_cache.enqueue_fulfilled_val = 0;
-    tls_cache.enqueue_req_seq = 0;
-
+    struct p1598_enqueue_ctx ctx = {.request=req, .ids=p1598_enter_request(NULL)};
+    struct p1598_enqueue_ctx *prev = tls_enqueue;
+    tls_enqueue = &ctx;
+    /* The block signature is unverified: pass the original pointer untouched. */
     ((void (*)(void *, SEL, void *, uint64_t, void *))g_orig_mgr_enqueue)(self, _cmd, req, prio, comp);
-
-    if (tls_cache.enqueue_fulfilled_seen || tls_cache.enqueue_built_snap) {
-        const char *outcome = (tls_cache.enqueue_fulfilled_seen && tls_cache.enqueue_fulfilled_val && !tls_cache.enqueue_built_snap)
-            ? "EXISTS_YES_REUSED"
-            : (tls_cache.enqueue_built_snap ? "ENQUEUED_REBUILD" : "NO_REBUILD_ENQUEUED");
-        p1598_emit("p1598-cache:", mach_absolute_time(),
-                   "op=enqueue req_seq=%u prio=%llu fulfilled_seen=%u fulfilled=%u built_snap=%u outcome=%s",
-                   tls_cache.enqueue_req_seq, (unsigned long long)prio,
-                   tls_cache.enqueue_fulfilled_seen, tls_cache.enqueue_fulfilled_val,
-                   tls_cache.enqueue_built_snap, outcome);
-    }
-
-    tls_cache.in_enqueue = prev_enq;
-    tls_cache.enqueue_built_snap = prev_built;
-    tls_cache.enqueue_fulfilled_seen = prev_fseen;
-    tls_cache.enqueue_fulfilled_val = prev_fval;
-    tls_cache.enqueue_req_seq = prev_rseq;
+    tls_enqueue = prev;
+    const char *outcome = ctx.builder_nonnull ? "BUILDER_RETURNED_OBJECT"
+        : ctx.builder_entered ? "BUILDER_RETURNED_NIL"
+        : ctx.fulfilled_true ? "FULFILLED_NO_BUILDER_OBSERVED" : "NO_BUILDER_OBSERVED";
+    p1598_emit("p1598-cache:", mach_absolute_time(),
+               "op=enqueue req_seq=%u ds_seq=%u srv_seq=%u req_assoc=%s ds_assoc=%s srv_assoc=%s "
+               "prio=%llu fulfilled_seen=%u fulfilled_true=%u builder_entered=%u builder_nonnull=%u "
+               "queue_commit=UNOBSERVED outcome=%s",
+               ctx.ids.req_seq, ctx.ids.ds_seq, ctx.ids.srv_seq, p1598_req_assoc(req ? &ctx : NULL), p1598_ds_assoc(ctx.ids.ds_seq),
+               p1598_srv_assoc(ctx.ids.srv_seq), (unsigned long long)prio, ctx.fulfilled_seen,
+               ctx.fulfilled_true, ctx.builder_entered, ctx.builder_nonnull, outcome);
 }
 
-/* 5-Milestone PBFPosterSnapshotter lifecycle (strictly separated). */
 #define P1598_SNAP_SLOTS 128u
+#define P1598_SNAP_RECLAIM_PROBES 8u
+struct p1598_snap_slot {
+    void *weak_location; /* maintained only by the sealed Objective-C runtime operations */
+    uintptr_t address;
+    bool pending;
+    struct p1598_snap_meta meta;
+};
 static os_unfair_lock g_snap_lock = OS_UNFAIR_LOCK_INIT;
-static struct { uintptr_t ptr; uint32_t id; } g_snap_map[P1598_SNAP_SLOTS];
+static struct p1598_snap_slot g_snap_map[P1598_SNAP_SLOTS];
 static uint32_t g_snap_next_id = 0;
+static uint32_t g_snap_probe_cursor = 0;
+static uint32_t g_finish_seq = 0;
+static _Thread_local uint32_t tls_finish_depth = 0;
 
-static uint32_t
-p1598_snap_id(void *self, bool remove_after)
+static Class g_snap_cls;
+static void *(*g_store_weak_or_nil)(void **, void *);
+static void *(*g_load_weak_retained)(void **);
+static void (*g_release_weak_load)(void *);
+
+static void
+p1598_prepare_snapshot_identity(void)
 {
-    uintptr_t p = (uintptr_t)self;
-    uint32_t id = 0;
+    Class cls = objc_getClass("PBFPosterSnapshotter");
+    Class base = objc_getClass("NSObject");
+    if (!cls || !base) return;
+    /* Require the exact snapshotter class and default weak support. No
+     * subclass or unknown weak-reference implementation is called here. */
+    SEL allows = sel_registerName("allowsWeakReference");
+    SEL retains = sel_registerName("retainWeakReference");
+    Method base_allows = class_getInstanceMethod(base, allows);
+    Method base_retains = class_getInstanceMethod(base, retains);
+    if (!base_allows || !base_retains ||
+        class_getInstanceMethod(cls, allows) != base_allows ||
+        class_getInstanceMethod(cls, retains) != base_retains) return;
+    g_store_weak_or_nil = (void *(*)(void **, void *))dlsym(RTLD_DEFAULT, "objc_storeWeakOrNil");
+    g_load_weak_retained = (void *(*)(void **))dlsym(RTLD_DEFAULT, "objc_loadWeakRetained");
+    g_release_weak_load = (void (*)(void *))dlsym(RTLD_DEFAULT, "objc_release");
+    if (g_store_weak_or_nil && g_load_weak_retained && g_release_weak_load) g_snap_cls = cls;
+}
+
+static struct p1598_snap_meta
+p1598_snapshot_visit(void *self, const struct p1598_lineage *claim)
+{
+    struct p1598_snap_meta result = {0};
+    if (!self || !g_snap_cls || object_getClass((__bridge id)self) != g_snap_cls) return result;
+    const uintptr_t raw = (uintptr_t)self;
+    struct p1598_snap_slot *available = NULL, *target = NULL;
+    void *hold[P1598_SNAP_RECLAIM_PROBES + 1u];
+    uint32_t held = 0, probed = P1598_SNAP_SLOTS;
+
     os_unfair_lock_lock(&g_snap_lock);
-    uint32_t free_i = P1598_SNAP_SLOTS;
     for (uint32_t i = 0; i < P1598_SNAP_SLOTS; i++) {
-        if (g_snap_map[i].ptr == p) {
-            id = g_snap_map[i].id;
-            if (remove_after) {
-                g_snap_map[i].ptr = 0;
-                g_snap_map[i].id = 0;
+        struct p1598_snap_slot *slot = &g_snap_map[i];
+        if (slot->address != raw) {
+            if (!slot->address && !available) available = slot;
+            continue;
+        }
+        if (slot->pending) goto unlock;
+        probed = i;
+        void *live = g_load_weak_retained(&slot->weak_location);
+        if (live) hold[held++] = live;
+        if (live == self) {
+            if (claim) p1598_snapshot_bind(&slot->meta.binding, *claim);
+            result = slot->meta;
+            goto unlock;
+        }
+        if (!live) available = slot; /* reused address gets a new generation */
+        else goto unlock;
+        break;
+    }
+    if (!available) {
+        for (uint32_t run = 0; run < P1598_SNAP_RECLAIM_PROBES; run++) {
+            uint32_t i = g_snap_probe_cursor++ % P1598_SNAP_SLOTS;
+            struct p1598_snap_slot *slot = &g_snap_map[i];
+            if (i == probed || slot->pending) continue;
+            void *live = g_load_weak_retained(&slot->weak_location);
+            if (!live) {
+                available = slot;
+                break;
             }
-            os_unfair_lock_unlock(&g_snap_lock);
-            return id;
-        }
-        if (g_snap_map[i].ptr == 0 && free_i == P1598_SNAP_SLOTS) {
-            free_i = i;
+            hold[held++] = live;
         }
     }
-    id = ++g_snap_next_id;
-    if (!remove_after) {
-        uint32_t slot = (free_i < P1598_SNAP_SLOTS) ? free_i : (id % P1598_SNAP_SLOTS);
-        g_snap_map[slot].ptr = p;
-        g_snap_map[slot].id = id;
+    if (available && g_snap_next_id < UINT32_MAX) {
+        target = available;
+        target->address = raw;
+        target->pending = true;
+        target->meta = (struct p1598_snap_meta){.snap=++g_snap_next_id};
     }
+unlock:
     os_unfair_lock_unlock(&g_snap_lock);
-    return id;
+    for (uint32_t i = 0; i < held; i++) g_release_weak_load(hold[i]);
+    if (target) {
+        bool registered = g_store_weak_or_nil(&target->weak_location, self) == self;
+        os_unfair_lock_lock(&g_snap_lock);
+        if (registered) {
+            if (claim) p1598_snapshot_bind(&target->meta.binding, *claim);
+            result = target->meta;
+        } else {
+            target->address = 0;
+            target->meta = (struct p1598_snap_meta){0};
+        }
+        target->pending = false;
+        os_unfair_lock_unlock(&g_snap_lock);
+    }
+    return result;
 }
 
 static uint8_t
 p1598_snap_needs_boot(void *self, SEL _cmd)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     uint8_t ret = ((uint8_t (*)(void *, SEL))g_orig_snap_needs_boot)(self, _cmd);
     p1598_emit("p1598-snap:", mach_absolute_time(),
                "milestone=BOOTUP_DECISION snap=%u val=%u scope=decision_only",
-               p1598_snap_id(self, false), (unsigned)(ret != 0));
+               snap, (unsigned)(ret != 0));
     return ret;
 }
 
 static uint8_t
 p1598_snap_disk_pop(void *self, SEL _cmd)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     uint8_t ret = ((uint8_t (*)(void *, SEL))g_orig_snap_disk_pop)(self, _cmd);
     p1598_emit("p1598-snap:", mach_absolute_time(),
                "milestone=DISK_POPULATE snap=%u ok=%u",
-               p1598_snap_id(self, false), (unsigned)(ret != 0));
+               snap, (unsigned)(ret != 0));
     return ret;
 }
 
 static uint8_t
 p1598_snap_asset_pop(void *self, SEL _cmd)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     uint8_t ret = ((uint8_t (*)(void *, SEL))g_orig_snap_asset_pop)(self, _cmd);
     p1598_emit("p1598-snap:", mach_absolute_time(),
                "milestone=ASSET_POPULATE snap=%u ok=%u",
-               p1598_snap_id(self, false), (unsigned)(ret != 0));
+               snap, (unsigned)(ret != 0));
     return ret;
 }
 
 static void
 p1598_snap_main_start(void *self, SEL _cmd)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     p1598_emit("p1598-snap:", mach_absolute_time(),
                "milestone=EXTENSION_LAUNCH_REQUESTED snap=%u",
-               p1598_snap_id(self, false));
+               snap);
     ((void (*)(void *, SEL))g_orig_snap_main_start)(self, _cmd);
 }
 
 static void
 p1598_snap_scene_state(void *self, SEL _cmd, void *scene)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     int64_t cstate = -1;
     if (g_fb_content_verified && g_sel_content_state && p1598_is_kind_of(scene, g_cls_fbscene)) {
         cstate = ((int64_t (*)(void *, SEL))objc_msgSend)(scene, g_sel_content_state);
     }
     p1598_emit("p1598-snap:", mach_absolute_time(),
                "milestone=SCENE_OBSERVED snap=%u content_state=%lld",
-               p1598_snap_id(self, false), (long long)cstate);
+               snap, (long long)cstate);
     ((void (*)(void *, SEL, void *))g_orig_snap_scene_state)(self, _cmd, scene);
 }
 
 static void
 p1598_snap_render_bg(void *self, SEL _cmd, void *err)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     char dom[48];
     int64_t code = 0;
     p1598_nserr_extract(err, dom, sizeof(dom), &code);
     ((void (*)(void *, SEL, void *))g_orig_snap_render_bg)(self, _cmd, err);
     p1598_emit("p1598-snap:", mach_absolute_time(),
                "milestone=RENDER_CALLBACK_RETURNED snap=%u err_dom=%s err_code=%lld",
-               p1598_snap_id(self, false), dom, (long long)code);
+               snap, dom, (long long)code);
 }
 
 static uint8_t
 p1598_snap_store_img(void *self, SEL _cmd, void *img, void *def, void **out_err)
 {
+    uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
     uint8_t ok = ((uint8_t (*)(void *, SEL, void *, void *, void **))g_orig_snap_store_img)(self, _cmd, img, def, out_err);
     p1598_emit("p1598-snap:", mach_absolute_time(),
                 "milestone=CACHE_WRITE_RESULT snap=%u ok=%u err_dom=%s err_code=0",
-                p1598_snap_id(self, false), (unsigned)(ok != 0), ok ? "none" : "OUT_ERROR_UNOBSERVED");
+                snap, (unsigned)(ok != 0), ok ? "none" : "OUT_ERROR_UNOBSERVED");
     return ok;
 }
 
 static void
 p1598_snap_finish(void *self, SEL _cmd, void *err)
 {
+    const uint32_t snap = p1598_snapshot_visit(self, NULL).snap;
+    const uint32_t finish_seq = __atomic_add_fetch(&g_finish_seq, 1, __ATOMIC_RELAXED);
+    const uint32_t previous_depth = tls_finish_depth;
+    const uint32_t depth = previous_depth + 1;
     char dom[48];
     int64_t code = 0;
     p1598_nserr_extract(err, dom, sizeof(dom), &code);
     p1598_emit("p1598-snap:", mach_absolute_time(),
-               "milestone=SNAP_FINISHED snap=%u err_dom=%s err_code=%lld",
-               p1598_snap_id(self, true), dom, (long long)code);
+               "milestone=FINISH_ENTER snap=%u finish_seq=%u finish_depth=%u err_dom=%s err_code=%lld",
+               snap, finish_seq, depth, dom, (long long)code);
+    tls_finish_depth = depth;
     ((void (*)(void *, SEL, void *))g_orig_snap_finish)(self, _cmd, err);
+    tls_finish_depth = previous_depth;
+    /* Return of this invocation only, not asynchronous render completion.
+     * Do not touch self here or retire the object's ID inside a nested call. */
+    p1598_emit("p1598-snap:", mach_absolute_time(),
+               "milestone=FINISH_RETURN snap=%u finish_seq=%u finish_depth=%u", snap, finish_seq, depth);
 }
 
 /* ============================================================================
@@ -1185,7 +1381,8 @@ p1598_poster_trace_init(void)
         hooked += p1598_swizzle("PBFPosterSnapshotReservation", '-', "fetchImageWithError:", "@24@0:8o^@16",
                                 UUID_POSTERBOARD, (IMP)p1598_res_fetch_img, &g_orig_res_fetch_img, NULL, NULL);
 
-        /* 5-Milestone Snapshotter lifecycle hooks */
+        p1598_prepare_snapshot_identity();
+        /* Snapshotter lifecycle hooks; identity may remain unknown. */
         hooked += p1598_swizzle("PBFPosterSnapshotter", '-', "needsToBootupExtension", "B16@0:8",
                                 UUID_POSTERBOARD, (IMP)p1598_snap_needs_boot, &g_orig_snap_needs_boot, NULL, NULL);
         hooked += p1598_swizzle("PBFPosterSnapshotter", '-', "_lock_populateSnapshotsFromDiskIfPossible", "B16@0:8",
@@ -1204,8 +1401,8 @@ p1598_poster_trace_init(void)
                                 UUID_POSTERBOARD, (IMP)p1598_snap_finish, &g_orig_snap_finish, NULL, NULL);
 
         p1598_emit("p1598-init:", mach_absolute_time(),
-                   "proc=PosterBoard hooked=%u bs_ctx=%u req_get=%u fb_cs=%u scope=userland_2c_narrow",
+                   "proc=PosterBoard hooked=%u bs_ctx=%u req_get=%u fb_cs=%u weak_identity=%u scope=userland_2c_narrow",
                    hooked, (unsigned)g_bs_ctx_verified, (unsigned)g_req_getters_verified,
-                   (unsigned)g_fb_content_verified);
+                   (unsigned)g_fb_content_verified, g_snap_cls ? 1u : 0u);
     }
 }

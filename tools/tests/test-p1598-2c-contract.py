@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 TRACE_M = REPO / "userland/src/p1598_poster_trace.m"
 INJECT_C = REPO / "userland/src/inject_profiler.c"
 BUILD_SH = REPO / "userland/build.sh"
+TRACE_BUDGET = REPO / "userland/src/p1598_trace_contract.h"
 
 EXPECTED_UUIDS = {
     "UUID_SPRINGBOARD": "ea573065f56538ab9adf96f097ce20a5",
@@ -78,6 +79,7 @@ class TestP1598Userland2CContract(unittest.TestCase):
         cls.trace_src = TRACE_M.read_text(encoding="utf-8")
         cls.inject_src = INJECT_C.read_text(encoding="utf-8")
         cls.build_src = BUILD_SH.read_text(encoding="utf-8")
+        cls.budget_src = TRACE_BUDGET.read_text(encoding="utf-8")
 
     def test_locked_ios165_uuids(self):
         for name, want_hex in EXPECTED_UUIDS.items():
@@ -110,9 +112,9 @@ class TestP1598Userland2CContract(unittest.TestCase):
     def test_slide_normalized_callsites_and_budget(self):
         self.assertIn("#define P1598_SB_CHECKIN_RET_OFF  0x42b1ccULL", self.trace_src)
         self.assertIn("#define P1598_SB_RUN_RET_OFF      0x42b1f0ULL", self.trace_src)
-        self.assertIn("#define P1598_BURST_CAP           128u", self.trace_src)
-        self.assertIn("#define P1598_GLOBAL_CAP          1024u", self.trace_src)
-        self.assertIn("#define P1598_QUIET_GAP_NS        5000000000ULL", self.trace_src)
+        self.assertIn("#define P1598_BURST_CAP           128u", self.budget_src)
+        self.assertIn("#define P1598_GLOBAL_CAP          1024u", self.budget_src)
+        self.assertIn("#define P1598_QUIET_GAP_NS        5000000000ULL", self.budget_src)
         self.assertIn("UNVERIFIED_UUID", self.trace_src)
         self.assertIn("EXTERNAL_CALLSITE", self.trace_src)
         self.assertIn("UNKNOWN_CALLSITE(+0x%llx)", self.trace_src)
@@ -130,7 +132,7 @@ class TestP1598Userland2CContract(unittest.TestCase):
         for required in (
             "CACHE_DISABLED_BY_REQUEST",
             "EXISTS_YES_NOT_PROVEN_USED",
-            "EXISTS_YES_REUSED",
+            "queue_commit=UNOBSERVED",
             "REACHABILITY_FALSE",
             "IMAGE_FETCH_FAILED",
             "UNKNOWN_NO_FETCH",
@@ -139,7 +141,8 @@ class TestP1598Userland2CContract(unittest.TestCase):
             "SCENE_OBSERVED",
             "RENDER_CALLBACK_RETURNED",
             "CACHE_WRITE_RESULT",
-            "SNAP_FINISHED",
+            "FINISH_ENTER",
+            "FINISH_RETURN",
             "UNKNOWN_SENDER",
             "OUT_ERROR_UNOBSERVED",
             "INHERITED_METHOD",
