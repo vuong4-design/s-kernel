@@ -39,6 +39,9 @@ static inline void hakios_p126_hit(unsigned index){(void)index;}
 #include <sys/systm.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
+#include "hakios.p1602_touch_quiet.h"
+extern unsigned hakios_p1568_requested(void);
+extern unsigned hakios_p152_ready(void);
 
 
 /* (every line also goes to the loader's log, as in the other drivers: see drivers/input/hakios.buttons.c) */
@@ -563,6 +566,28 @@ power_cycle(void)
  *   6  watch it (the default)
  */
 static void
+p1602_maybe_seed_boot_quiet(void)
+{
+	static bool seeded;
+	if (seeded) return;
+	bool any_down = false;
+	for (unsigned f = 0; f < FINGERS; f++)
+		any_down |= finger_down[f];
+	if (stats.downs != 0 || stats.events != 0) {
+		seeded = true;
+		return;
+	}
+	if (!p1602_touch_boot_seed_eligible(hakios_p1568_requested() != 0,
+	    hakios_p152_ready() != 0, seeded, stats.downs, stats.events,
+	    any_down, irq_low(), bus.transfers, bus.errors)) {
+		return;
+	}
+	seeded = true;
+	hakios_exynos_cpufreq_touch();
+	say("p1602-touch: boot-quiet seed applied (s6sy761 healthy, 0 touches, fingers=0)\n");
+}
+
+static void
 touch_thread(void *arg, __unused wait_result_t wr_)
 {
 	uint32_t steps = (uint32_t)(uintptr_t)arg, step = 0, error;
@@ -652,6 +677,7 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 		    "coordinates are 0-%u x 0-%u\n", TOUCH_SPI, res_x - 1, res_y - 1);
 		for (unsigned tick = 1;; tick++) {
 			delay_for_interval(1000, NSEC_PER_MSEC);
+			p1602_maybe_seed_boot_quiet();
 			if (tick % IRQ_MINUTE_TICKS == 0) {
 				say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x), "
 				    "%llu IRQs\n", stats.downs, stats.events, bus.transfers, bus.errors, bus.last_error, irqs);
@@ -702,6 +728,7 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 				__atomic_fetch_add(&p69_touch_event_reads, 1, __ATOMIC_RELAXED);
 				read_events();
 			}
+			if (tick % 250 == 0) p1602_maybe_seed_boot_quiet();
 			if (tick % MINUTE_TICKS == 0) {
 				say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x)\n",
 				    stats.downs, stats.events, bus.transfers, bus.errors, bus.last_error);

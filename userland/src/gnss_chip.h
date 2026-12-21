@@ -48,6 +48,7 @@ int gc_esw_blocks(void);                        /* the blocks the last gc_esw_lo
 int gc_peek(uint32_t addr, uint16_t len, uint8_t *out);         /* the hub's memory (SSP 0xEC, boot-arg shub_peek=1) */
 int gc_ar_table_cut(void);                      /* RPC 0x05: 0xffff over the MiniMe's AR table; 1 cut, 0 skipped, -1 */
 int gc_engine_on(void);                         /* RESET, esw_ctrl (retain), CONFIG_SET (no EXT_OSC), EXT_LNA, IDLE, ON */
+int gc_engine_off(void);                        /* P1602: best-effort gnss_stop, GC_OFF/GC_RESET, GnssPvtDataStart(0) */
 int gc_last_state(void);                        /* the last STATE_REPORT's new state, -1 none */
 void gc_mask_position(char *text);              /* masks what could be a position in a line of the chip's text */
 

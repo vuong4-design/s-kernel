@@ -1090,6 +1090,7 @@ chip_wait_want(bool want, double seconds)
 }
 
 /* the sequence of docs/gnss.md; true with the receiver searching */
+static bool p1602_chip_touched;
 static bool
 chip_bringup(bool *engine_started)
 {
@@ -1146,6 +1147,7 @@ chip_bringup(bool *engine_started)
 	}
     if(chip_cancelled())return false;
 	set_step(what = "GnssPvtDataStart", NULL);
+	p1602_chip_touched = true;
 	if (gc_rpc(0x1c, pvt_start, 1) != 0) goto fail;                       /* GnssPvtDataStart(1) */
     if(chip_cancelled())return false;
 	post_state(@"loading_esw", nil);
@@ -1232,7 +1234,7 @@ chip_thread(void *arg)
 		gen = atomic_load(&sess_gen);p1560_chip_gen=gen;
         if(p1560_gnss_on && !chip_current())continue;
         if(p1560_gnss_on && p1560_worker_key_ready)pthread_setspecific(p1560_worker_key,(void *)(uintptr_t)gen);
-        bool engine_started=false;
+        bool engine_started=false; p1602_chip_touched=false;
 		if (gc_open(&ev) != 0) {
 			int e = errno;
 
@@ -1265,11 +1267,14 @@ chip_thread(void *arg)
 			if (!failed && (!p1560_gnss_on || gen==atomic_load(&sess_gen)))set_step("gnss_stop", NULL);
 			gc_pvt("gnss_stop");
 			gc_poll(5);                                /* the engine's last statistics, for the session log */
+			(void)gc_engine_off();
 			while (chip_current())            /* after a failure: in error until the receiver is let go */
 				if (gc_poll(0.5) != 0) usleep(500000);
 		} else {
-            /* A completed engine ON may be cancelled before searching. */
+            /* P1602: shut down the BCM4775 engine immediately even if bring-up failed
+             * mid-flight (e.g. RPC 0x1e timeout leaving state=4 running zombie). */
             if(p1560_gnss_on && engine_started){gc_pvt("gnss_stop");gc_poll(5);}
+            if(engine_started || p1602_chip_touched)(void)gc_engine_off();
 			while (chip_current())            /* stay in error until the receiver is let go */
 				if (gc_poll(0.5) != 0) usleep(500000);
 		}

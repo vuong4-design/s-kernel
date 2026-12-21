@@ -117,12 +117,19 @@ p1601_hub_text_suppress(bool enabled, bool ready, bool verbose_log,
 {
     if (!enabled || !ready || verbose_log || !what || !text)
         return false;
-    if (!p1601_str_eq(what, "says"))
+    bool is_says = p1601_str_eq(what, "says");
+    bool is_log = p1601_str_eq(what, "log");
+    if (!is_says && !is_log)
         return false;
     if (p1601_str_has(text, "ERR") || p1601_str_has(text, "FAIL") ||
         p1601_str_has(text, "Reset") || p1601_str_has(text, "Panic") ||
-        p1601_str_has(text, "WDT") || p1601_str_has(text, "Crash"))
+        p1601_str_has(text, "WDT") || p1601_str_has(text, "Crash") ||
+        p1601_str_has(text, "ASSERT") || p1601_str_has(text, "Assert"))
         return false;
+    /* P1602 Fix 1B: suppress high-rate steady-state SHUB_RPC_LOG UART flood
+     * post-boot unless shub_log=1. gnss_post() already ran before text_rpc(). */
+    if (is_log)
+        return true;
     return p1601_str_has(text, "Sensor_") ||
            p1601_str_has(text, "MG-") ||
            p1601_str_has(text, "CPUART:") ||

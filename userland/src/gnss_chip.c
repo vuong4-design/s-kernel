@@ -727,6 +727,27 @@ gc_engine_on(void)
 }
 
 int
+gc_engine_off(void)
+{
+	static const uint8_t pvt_stop[1] = { 0 };
+	int rc = 0;
+
+	if (fd < 0) return -1;
+	/* P1602: ensure the BCM4775 GNSS engine is powered down even if gc_engine_on()
+	 * failed mid-bringup (e.g. RPC 0x1e timeout leaving state=4 running). */
+	(void)gc_pvt("gnss_stop");
+	(void)gc_poll(0.5);
+	last_state = -1;
+	if (control(GC_OFF) != 0 || gc_wait_state(GC_OFF, 2.0) != 0) {
+		if (control(GC_RESET) != 0) rc = -1;
+		else (void)gc_poll(0.5);
+	}
+	(void)gc_rpc(0x1c, pvt_stop, 1);
+	say("p1602-gnss: engine_off rc=%d last_state=%d", rc, last_state);
+	return rc;
+}
+
+int
 gc_open(const struct gc_events *e)
 {
 	memset(&ev, 0, sizeof(ev));
