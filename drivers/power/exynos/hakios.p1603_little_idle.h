@@ -9,10 +9,15 @@
  * UFS safe and idle, input quiet, BIG parked, no fingers/interactive/boost,
  * LITTLE load <= 35%, no pilot busy, and no prior APM fault.
  * Any APM error permanently latches fallback to 598 MHz. */
+/* Asymmetric load hysteresis prevents 455 <-> 598 MHz ping-pong:
+ * at 598 MHz idle load ~28-32% scales by 598/455 = 1.314x to ~37-42% upon
+ * entering 455 MHz. Enter <= 40% (from 598 MHz); stay <= 58% (while at 455 MHz,
+ * still below scion TARGET_PCT = 60%). */
 enum {
     P1603_LIT_DEEP_IDLE_KHZ = 455000u,
     P1603_LIT_FALLBACK_KHZ = 598000u,
-    P1603_LIT_LOAD_MAX = 35u
+    P1603_LIT_LOAD_ENTER_MAX = 40u,
+    P1603_LIT_LOAD_STAY_MAX = 58u
 };
 
 static inline uint32_t
@@ -21,8 +26,9 @@ p1603_little_idle_floor_khz(uint32_t current_floor, bool p1603_enabled,
     bool ufs_safe, bool ufs_block, bool ufs_busy,
     bool input_quiet, bool big_parked, unsigned fingers_down,
     bool interactive_now, uint32_t boost_floor, unsigned lit_load,
-    bool pilot_busy, bool faulted)
+    bool currently_at_455, bool pilot_busy, bool faulted)
 {
+    unsigned max_load;
     if (!p1603_enabled || !gov_scion || !p152_settled || !p152_ready)
         return current_floor;
     if (!ufs_safe || ufs_block || ufs_busy)
@@ -30,7 +36,8 @@ p1603_little_idle_floor_khz(uint32_t current_floor, bool p1603_enabled,
     if (!input_quiet || !big_parked || fingers_down != 0 ||
         interactive_now || boost_floor != 0)
         return current_floor;
-    if (lit_load > P1603_LIT_LOAD_MAX || pilot_busy || faulted)
+    max_load = currently_at_455 ? P1603_LIT_LOAD_STAY_MAX : P1603_LIT_LOAD_ENTER_MAX;
+    if (lit_load > max_load || pilot_busy || faulted)
         return current_floor;
     if (current_floor > P1603_LIT_FALLBACK_KHZ)
         return current_floor;

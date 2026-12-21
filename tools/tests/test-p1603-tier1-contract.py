@@ -31,6 +31,8 @@ class TestP1603Tier1AndPsciProbe(unittest.TestCase):
         self.assertIn('#include "hakios.p1603_little_idle.h"', cpu)
         self.assertIn("P1603_LIT_DEEP_IDLE_KHZ = 455000u", hdr)
         self.assertIn("P1603_LIT_FALLBACK_KHZ = 598000u", hdr)
+        self.assertIn("P1603_LIT_LOAD_ENTER_MAX = 40u", hdr)
+        self.assertIn("P1603_LIT_LOAD_STAY_MAX = 58u", hdr)
         self.assertIn("p1603_little_idle_floor_khz(", cpu)
         self.assertIn("p1603_little_rate_admitted(", cpu)
         self.assertIn("hakios_p1603_lit455_set(", cpu)

@@ -14,43 +14,52 @@ int main(void) {
     assert(p1603_touch_screen_on_poll_ms(true, true, true, true, true, false) == 4u);
     assert(p1603_touch_screen_on_poll_ms(true, true, true, true, false, true) == 4u);
 
-    /* 1B: Qualified LITTLE CPUCL0 455 MHz deep-idle floor */
+    /* 1B: Qualified LITTLE CPUCL0 455 MHz deep-idle floor with asymmetric hysteresis */
+    /* Enter threshold (from 598 MHz): <= 40% */
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 15u, false, false) == 455000u);
+        true, false, false, true, true, 0u, false, 0u, 15u, false, false, false) == 455000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 35u, false, false) == 455000u);
+        true, false, false, true, true, 0u, false, 0u, 40u, false, false, false) == 455000u);
+    assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
+        true, false, false, true, true, 0u, false, 0u, 41u, false, false, false) == 598000u);
+    /* Stay threshold (while already at 455 MHz): <= 58% prevents 455 <-> 598 ping-pong */
+    assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
+        true, false, false, true, true, 0u, false, 0u, 45u, true, false, false) == 455000u);
+    assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
+        true, false, false, true, true, 0u, false, 0u, 58u, true, false, false) == 455000u);
+    assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
+        true, false, false, true, true, 0u, false, 0u, 59u, true, false, false) == 598000u);
+    /* Disqualifiers still fail open immediately even while at 455 MHz */
     assert(p1603_little_idle_floor_khz(598000u, false, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, false, true, true,
-        true, false, false, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, false, true,
-        true, false, false, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, false,
-        true, false, false, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        false, false, false, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        false, false, false, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, true, false, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, true, false, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, true, true, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, true, true, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, false, true, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, false, true, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, false, 0u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, false, 0u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 1u, false, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 1u, false, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, true, 0u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 0u, true, 0u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 1053000u, 10u, false, false) == 598000u);
+        true, false, false, true, true, 0u, false, 1053000u, 10u, true, false, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 36u, false, false) == 598000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, true, true, false) == 598000u);
     assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 10u, true, false) == 598000u);
-    assert(p1603_little_idle_floor_khz(598000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 10u, false, true) == 598000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, true, false, true) == 598000u);
     assert(p1603_little_idle_floor_khz(1053000u, true, true, true, true,
-        true, false, false, true, true, 0u, false, 0u, 10u, false, false) == 1053000u);
+        true, false, false, true, true, 0u, false, 0u, 10u, false, false, false) == 1053000u);
 
     /* Rate admission helper */
     assert(p1603_little_rate_admitted(455000u, true, true, false, false, false, false));

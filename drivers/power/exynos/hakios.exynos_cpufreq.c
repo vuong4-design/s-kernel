@@ -2474,7 +2474,7 @@ set_rate(struct cluster *c, uint32_t khz, uint32_t max)
 		} else {
 			uint64_t n = __atomic_add_fetch(&p1603_lit455_entries, 1u, __ATOMIC_RELAXED);
 			if (n == 1)
-				say("p1603-lit455: active floor=455000kHz uv=593750uV fallback=598000kHz\n");
+				say("p1603-lit455: active floor=455000kHz uv=593750uV fallback=598000kHz hyst=40/58\n");
 		}
 	}
 
@@ -2843,7 +2843,7 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 	        hakios_p124_ufs_safe(),p13_ufs_block_floor(),hakios_p124_ufs_busy(),
 	        hakios_p123_input_quiet(now),p1592_park.parked,
 	        __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),interactive(now),
-	        c->boost_floor,c->load,p1603_busy,
+	        c->boost_floor,c->load,c->cur<=P1603_LIT_DEEP_IDLE_KHZ,p1603_busy,
 	        __atomic_load_n(&p1603_lit455_fault,__ATOMIC_ACQUIRE)!=0);
 	    __atomic_store_n(&p1603_lit455_active,p1603_fl==P1603_LIT_DEEP_IDLE_KHZ?1u:0u,__ATOMIC_RELEASE);
 	    floor=p1603_fl;
