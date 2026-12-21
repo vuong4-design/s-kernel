@@ -109,6 +109,30 @@ volatile uint64_t hakios_p124_wfi_hist[8][5];
 volatile uint64_t hakios_p124_wfi_bounds[4];
 #include "hakios_p125_impl.h"
 #include "hakios_p1588_impl.h"
+#include <arm64/hakios.p1604_psci3b1.h>
+struct hakios_p1604_3b1_state hakios_p1604_3b1;
+#if defined(GENERIC_PSCI_SMP)
+extern uint32_t psci_smp_hvc;
+static int32_t
+p1604_standby_smc(uint32_t state)
+{
+	if (!p1604_standby_state_allowed(state)) {
+		return -2;
+	}
+	register uint64_t x0 __asm__("x0") = (uint64_t)P1604_PSCI_CPU_SUSPEND64;
+	register uint64_t x1 __asm__("x1") = (uint64_t)state;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+	if (psci_smp_hvc) {
+		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	} else {
+		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	}
+	return (int32_t)x0;
+}
+#endif
 /* P12.4.1: classify actual software timer service and deadline requests.
  * Overlapping reasons are counted independently; no callback/deadline changes.
  * 0 calls, 1 idle, 2 queue, 3 running, 4 none, 5 before rtcPop,
@@ -697,11 +721,75 @@ cpu_idle(void)
         uint64_t p1274_end=__atomic_load_n(&hakios_p1274_deadline,__ATOMIC_ACQUIRE);
 		if ((p12_probe || p127_probe || p1274_end) && p12_id < 8)
 			p12_began = mach_absolute_time();
-#if HAS_RETENTION_STATE
-		arm64_retention_wfi();
-#else
-		__builtin_arm_wfi();
+		bool p1604_slept = false;
+#if defined(GENERIC_PSCI_SMP)
+		if (__improbable(__atomic_load_n(&hakios_p1604_3b1.armed, __ATOMIC_ACQUIRE) != 0u &&
+		    __atomic_load_n(&hakios_p1604_3b1.done, __ATOMIC_ACQUIRE) == 0u &&
+		    cpu_data_ptr->cpu_phys_id == P1604_TARGET_BIG3_PHYS)) {
+			uint64_t p1604_now = mach_absolute_time();
+			uint64_t p1604_min = __atomic_load_n(&hakios_p1604_3b1.min_ticks, __ATOMIC_ACQUIRE);
+			if (p1604_big3_standby_admit(true, p12_id, cpu_data_ptr->cpu_phys_id,
+			    false, cpu_interrupt_is_pending(), p1604_now, cpu_data_ptr->rtcPop, p1604_min)) {
+				if (!hakios_p1604_3b1.meta_captured) {
+					uint64_t rpa = (uint64_t)ml_static_vtop((vm_offset_t)&resume_idle_cpu);
+					uint64_t lpa = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+					hakios_p1604_3b1.big3_cpu = p12_id;
+					hakios_p1604_3b1.big3_phys = cpu_data_ptr->cpu_phys_id;
+					hakios_p1604_3b1.reset_handler = (uint64_t)cpu_data_ptr->cpu_reset_handler;
+					hakios_p1604_3b1.resume_idle_pa = rpa;
+					hakios_p1604_3b1.low_reset_pa = lpa;
+					hakios_p1604_3b1.reset_match = (hakios_p1604_3b1.reset_handler == rpa) ? 1u : 0u;
+					hakios_p1604_3b1.sctlr = __builtin_arm_rsr64("SCTLR_EL1");
+					hakios_p1604_3b1.tcr = __builtin_arm_rsr64("TCR_EL1");
+					hakios_p1604_3b1.icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
+					hakios_p1604_3b1.icc_pmr = __builtin_arm_rsr64("ICC_PMR_EL1");
+					hakios_p1604_3b1.icc_bpr1 = __builtin_arm_rsr64("ICC_BPR1_EL1");
+					hakios_p1604_3b1.icc_igrpen1 = __builtin_arm_rsr64("ICC_IGRPEN1_EL1");
+					hakios_p1604_3b1.cntv_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+					hakios_p1604_3b1.meta_captured = 1u;
+				}
+				if (hakios_p1604_3b1.core_attempts < P1604_PROBE_A_LIMIT && hakios_p1604_3b1.core_err == 0u) {
+					uint64_t t0 = mach_absolute_time();
+					int32_t rc = p1604_standby_smc(P1604_STATE_CORE_STANDBY);
+					uint64_t dt = mach_absolute_time() - t0;
+					hakios_p1604_3b1.core_attempts++;
+					hakios_p1604_3b1.core_last_rc = rc;
+					if (rc == 0) {
+						hakios_p1604_3b1.core_ok++;
+						hakios_p1604_3b1.core_ticks_sum += dt;
+						if (hakios_p1604_3b1.core_ok == 1u || dt < hakios_p1604_3b1.core_ticks_min)
+							hakios_p1604_3b1.core_ticks_min = dt;
+						if (dt > hakios_p1604_3b1.core_ticks_max)
+							hakios_p1604_3b1.core_ticks_max = dt;
+						p1604_slept = true;
+					} else {
+						hakios_p1604_3b1.core_err++;
+					}
+				} else if (hakios_p1604_3b1.clus_attempts < P1604_PROBE_B_LIMIT) {
+					uint64_t t0 = mach_absolute_time();
+					int32_t rc = p1604_standby_smc(P1604_STATE_CLUSTER_STANDBY);
+					uint64_t dt = mach_absolute_time() - t0;
+					hakios_p1604_3b1.clus_attempts++;
+					hakios_p1604_3b1.clus_last_rc = rc;
+					hakios_p1604_3b1.clus_ticks = dt;
+					if (rc == 0) {
+						hakios_p1604_3b1.clus_ok++;
+						p1604_slept = true;
+					} else {
+						hakios_p1604_3b1.clus_err++;
+					}
+					__atomic_store_n(&hakios_p1604_3b1.done, 1u, __ATOMIC_RELEASE);
+				}
+			}
+		}
 #endif
+		if (!p1604_slept) {
+#if HAS_RETENTION_STATE
+			arm64_retention_wfi();
+#else
+			__builtin_arm_wfi();
+#endif
+		}
 		if (p12_began && p12_id < 8) {
 			uint64_t p12_ended = mach_absolute_time();
 			if (p12_ended >= p12_began) {
