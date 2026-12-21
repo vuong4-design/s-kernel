@@ -173,6 +173,8 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p1595_mif.h"
 #include "hakios.p1596_mif676.h"
 #include "hakios.p1596_diag.h"
+#include "hakios.p1603_little_idle.h"
+extern int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4]);
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -292,7 +294,9 @@ static uint32_t p12_cpu_mode, p12_frame_streak;
 static uint64_t p12_late_until;
 static uint64_t p12_eligible_windows, p12_scaled_windows, p12_touch_bypass,
     p12_late_bypass, p12_static_bypass;
-static bool p1593_on, p1594_on, p1595_on, p1596_on;
+static bool p1593_on, p1594_on, p1595_on, p1596_on, p1603_on;
+static uint32_t p1603_lit455_active, p1603_lit455_fault;
+static uint64_t p1603_lit455_entries, p1603_lit455_errors;
 static uint64_t p1593_active_last, p1593_static_frames_ignored, p1593_bg_storm_clamps;
 static struct p1594_fg_tracker p1594_fg_st;
 static struct p1594_bus_state p1594_bus_st = {
@@ -1041,6 +1045,19 @@ static int p1592_thermal_stats(__unused struct sysctl_oid *o,__unused void *a,__
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1592_thermal_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1592_thermal_stats,"A","P1592 static-idle floor, BIG soft-park and early thermal ceiling");
+static int p1603_lit455_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[240];
+    snprintf(out,sizeof(out),"version=1 enabled=%u active=%u fault=%u entries=%llu errors=%llu cur_lit=%u floor_lit=%u",
+        p1603_on?1u:0u,
+        __atomic_load_n(&p1603_lit455_active,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&p1603_lit455_fault,__ATOMIC_ACQUIRE),
+        (unsigned long long)__atomic_load_n(&p1603_lit455_entries,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&p1603_lit455_errors,__ATOMIC_RELAXED),
+        clusters[0].cur,
+        __atomic_load_n(&p1592_pub_lit_floor,__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1603_lit455_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1603_lit455_stats,"A","P1603 qualified LITTLE 455 MHz deep-idle floor stats");
 __attribute__((weak)) void hakios_p1593_wifi_pcie_state(unsigned *gated,unsigned *gates){if(gated)*gated=0;if(gates)*gates=0;}
 __attribute__((weak)) void hakios_p1593_wifi_stats_get(unsigned *ui_off,uint64_t *quiesced,unsigned *auto_pm){if(ui_off)*ui_off=0;if(quiesced)*quiesced=0;if(auto_pm)*auto_pm=0;}
 __attribute__((weak)) void hakios_p1593_bt_stats_get(unsigned *gated,unsigned *gates,uint64_t *sleeps){if(gated)*gated=0;if(gates)*gates=0;if(sleeps)*sleeps=0;}
@@ -2427,7 +2444,13 @@ set_rate(struct cluster *c, uint32_t khz, uint32_t max)
 		ocp_level(khz);         /* (cpufreq_ocp=1 only: before the change, as exynos-ocp's PRECHANGE notifier) */
 	}
 	began = mach_absolute_time();
-	if(c==&clusters[0] && p1279_profile && khz<598000u){
+	bool p1603_lit455 = (c == &clusters[0]) && p1603_little_rate_admitted(
+	    khz, p1603_on,
+	    __atomic_load_n(&p1603_lit455_active, __ATOMIC_ACQUIRE) != 0,
+	    p13_ufs_block_floor(), hakios_p124_ufs_busy(),
+	    p1533_busy() || p1277_auto_blocks(),
+	    __atomic_load_n(&p1603_lit455_fault, __ATOMIC_ACQUIRE) != 0);
+	if(c==&clusters[0] && p1279_profile && khz<598000u && !p1603_lit455){
         khz=598000u;if(max<598000u)hakios_p12714_ceiling(max,598000u,c->cur);
     }
 	/* Final awake-pilot check before any low request. Native reservations
@@ -2436,13 +2459,24 @@ set_rate(struct cluster *c, uint32_t khz, uint32_t max)
     if(p33){
         __atomic_store_n(&p1533_transition,1,__ATOMIC_SEQ_CST);
         if(!p1533_floor(mach_absolute_time()) || __atomic_load_n(&p1533_ufs_refs,__ATOMIC_SEQ_CST)){
-            if(max>=1053000u)khz=1053000u;
+            if(max>=1053000u){khz=1053000u;p1603_lit455=false;}
             else __atomic_store_n(&p1533_cancel,1,__ATOMIC_RELEASE);
         }
     }
     bool p35_little=c==&clusters[0];
     if(p35_little)__atomic_add_fetch(&p1535_rate_epoch,1,__ATOMIC_SEQ_CST);
-	e = dvfs_request(c->index, khz, answer);
+	e = p1603_lit455 ? hakios_p1603_lit455_set(khz, answer) : dvfs_request(c->index, khz, answer);
+	if (p1603_lit455) {
+		if (e != 0) {
+			__atomic_store_n(&p1603_lit455_fault, 1u, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&p1603_lit455_errors, 1u, __ATOMIC_RELAXED);
+			say("p1603-lit455: APM err=%d; latched fallback floor=598000kHz\n", e);
+		} else {
+			uint64_t n = __atomic_add_fetch(&p1603_lit455_entries, 1u, __ATOMIC_RELAXED);
+			if (n == 1)
+				say("p1603-lit455: active floor=455000kHz uv=593750uV fallback=598000kHz\n");
+		}
+	}
 
 	residency(c, began);
 	nanoseconds_to_absolutetime((uint64_t)BOUNCE_MS * NSEC_PER_MSEC, &bounce);
@@ -2800,9 +2834,19 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 	    else hakios_p127_metric(3,1,1);
 	}
 	if(c==&clusters[0]){
+	    bool p1603_busy=trial!=0 || p127!=0 || p1533_busy() || p1277_auto_blocks();
 	    floor=p1592_little_idle_floor(floor,p1463_repair_boot && p1568_on && gov_policy==2,
 	        __atomic_load_n(&p152_start_done,__ATOMIC_ACQUIRE)!=0,hakios_p124_ufs_safe(),
-	        p13_ufs_block_floor(),trial!=0 || p127!=0 || p1533_busy() || p1277_auto_blocks());
+	        p13_ufs_block_floor(),p1603_busy);
+	    uint32_t p1603_fl=p1603_little_idle_floor_khz(floor,p1603_on,gov_policy==2,
+	        __atomic_load_n(&p152_start_done,__ATOMIC_ACQUIRE)!=0,hakios_p152_ready()!=0,
+	        hakios_p124_ufs_safe(),p13_ufs_block_floor(),hakios_p124_ufs_busy(),
+	        hakios_p123_input_quiet(now),p1592_park.parked,
+	        __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),interactive(now),
+	        c->boost_floor,c->load,p1603_busy,
+	        __atomic_load_n(&p1603_lit455_fault,__ATOMIC_ACQUIRE)!=0);
+	    __atomic_store_n(&p1603_lit455_active,p1603_fl==P1603_LIT_DEEP_IDLE_KHZ?1u:0u,__ATOMIC_RELEASE);
+	    floor=p1603_fl;
 	    __atomic_store_n(&p1592_pub_lit_floor,floor,__ATOMIC_RELAXED);
 	}
 	if(c==&clusters[1] && p1594_on){
@@ -3683,6 +3727,8 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
     p1594_on=p1593_on;
     p1595_on=p1594_on;
     p1596_on=p1595_on;
+    p1603_on=p1596_on;
+    p1603_psci_probe_once(p1568_on); /* Phase 3A: read-only PSCI capability probe, never suspends */
     if(p1594_on && !p1594_bus_wake_call)
         p1594_bus_wake_call=thread_call_allocate(p1594_bus_wake_worker,NULL);
     uint32_t p1566_bigmask=0;

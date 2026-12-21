@@ -42,6 +42,7 @@ static inline void hakios_p126_hit(unsigned index){(void)index;}
 #include "hakios.p1602_touch_quiet.h"
 extern unsigned hakios_p1568_requested(void);
 extern unsigned hakios_p152_ready(void);
+extern bool hakios_p123_input_quiet(uint64_t now);
 
 
 /* (every line also goes to the loader's log, as in the other drivers: see drivers/input/hakios.buttons.c) */
@@ -767,6 +768,26 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 					}
 					if(hakios_p126_active(P126_TOUCH_LEEWAY) && !irq_low()){
 						p126_slack=true;hakios_p126_hit(4);
+					}
+				}
+			} else {
+				bool active = false;
+				for (unsigned f = 0; f < FINGERS; f++)
+					active |= finger_down[f];
+				uint32_t on_ms = p1603_touch_screen_on_poll_ms(
+				    hakios_p1568_requested() != 0,
+				    hakios_p152_ready() != 0,
+				    true,
+				    hakios_p123_input_quiet(mach_absolute_time()),
+				    active,
+				    irq_low());
+				if (on_ms > interval) {
+					interval = on_ms;
+					static bool p1603_touch_logged;
+					if (!p1603_touch_logged) {
+						p1603_touch_logged = true;
+						say("p1603-touch: idle_poll_ms=%u active_poll_ms=%u irq_mode=polled_adaptive\n",
+						    on_ms, POLL_MS);
 					}
 				}
 			}

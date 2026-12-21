@@ -35,4 +35,29 @@ s9_p1601_clock_should_skip(uint64_t now_us, uint64_t last_input_us,
         return false;
     return true;
 }
+
+/* P1603 1C: Quiet cadence for SpringBoard hi_pump() main-queue timer.
+ * When Home is visible, untouched >= 10 s, and no manual gate/override or
+ * active auto-A/B trial is running, relax hi_pump() from 1 s to 5 s (-80%
+ * SpringBoard UIWindow/CALayer inspection walks and hi: UART traffic),
+ * snapping back immediately to 1 s on any touch, gate, or trial. */
+enum {
+    P1603_HI_PUMP_QUIET_US = 10000000u,
+    P1603_HI_PUMP_ACTIVE_S = 1u,
+    P1603_HI_PUMP_IDLE_S = 5u
+};
+
+static inline unsigned
+s9_p1603_hi_pump_interval_s(uint64_t now_us, uint64_t last_input_us,
+    bool home_ready, bool gate_active, bool p124_active,
+    bool p10_active, bool auto_trial_active)
+{
+    if (!home_ready || gate_active || p124_active || p10_active || auto_trial_active)
+        return P1603_HI_PUMP_ACTIVE_S;
+    if (!last_input_us || now_us < last_input_us)
+        return P1603_HI_PUMP_ACTIVE_S;
+    if (now_us - last_input_us < (uint64_t)P1603_HI_PUMP_QUIET_US)
+        return P1603_HI_PUMP_ACTIVE_S;
+    return P1603_HI_PUMP_IDLE_S;
+}
 #endif

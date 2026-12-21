@@ -1136,6 +1136,53 @@ static int p1277_psci_stats_sysctl(__unused struct sysctl_oid *o,__unused void *
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1277_psci_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1277_psci_stats_sysctl,"A","Read-only PSCI capability query; no CPU suspend");
+#include "hakios.p1603_little_idle.h"
+/* Phase 3A: Automatic read-only PSCI capability probe under c68=1.
+ * Whitelists ONLY PSCI_VERSION, PSCI_FEATURES, and PSCI_AFFINITY_INFO64.
+ * Never calls CPU_SUSPEND, CPU_OFF, or SYSTEM_SUSPEND. */
+static uint32_t p1603_psci_done,p1603_psci_ver,p1603_psci_f_cs,p1603_psci_f_co,p1603_psci_f_ss,p1603_psci_f_sr,p1603_psci_aff_big0;
+#if defined(__arm64__) || defined(__aarch64__)
+static uint32_t p1603_psci_ro_smc(uint32_t id,uint64_t arg1,uint64_t arg2){
+    if(!p1603_psci_ro_allowed(id,arg1,arg2))return UINT32_MAX;
+    register uint64_t x0 __asm__("x0")=id,x1 __asm__("x1")=arg1;
+    register uint64_t x2 __asm__("x2")=arg2,x3 __asm__("x3")=0;
+    __asm__ volatile("smc #0":"+r"(x0),"+r"(x1),"+r"(x2),"+r"(x3)::
+        "x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","memory");
+    return (uint32_t)x0;
+}
+#endif
+static __unused void p1603_psci_probe_once(bool enabled){
+    if(!enabled || __atomic_load_n(&p1603_psci_done,__ATOMIC_ACQUIRE))return;
+    uint32_t ver=UINT32_MAX,f_cs=UINT32_MAX,f_co=UINT32_MAX,f_ss=UINT32_MAX,f_sr=UINT32_MAX,aff=UINT32_MAX;
+#if defined(__arm64__) || defined(__aarch64__)
+    ver=p1603_psci_ro_smc(P1603_PSCI_VERSION_ID,0,0);
+    if((int32_t)ver>=0 && (ver>>16)>=1){
+        f_cs=p1603_psci_ro_smc(P1603_PSCI_FEATURES_ID,P1603_PSCI_Q_CPU_SUSPEND64,0);
+        f_co=p1603_psci_ro_smc(P1603_PSCI_FEATURES_ID,P1603_PSCI_Q_CPU_OFF,0);
+        f_ss=p1603_psci_ro_smc(P1603_PSCI_FEATURES_ID,P1603_PSCI_Q_SYSTEM_SUSPEND64,0);
+        f_sr=p1603_psci_ro_smc(P1603_PSCI_FEATURES_ID,P1603_PSCI_Q_STAT_RESIDENCY64,0);
+        aff=p1603_psci_ro_smc(P1603_PSCI_AFFINITY_INFO64_ID,P1603_PSCI_MPIDR_BIG0,0);
+    }
+#endif
+    p1603_psci_ver=ver;p1603_psci_f_cs=f_cs;p1603_psci_f_co=f_co;
+    p1603_psci_f_ss=f_ss;p1603_psci_f_sr=f_sr;p1603_psci_aff_big0=aff;
+    __atomic_store_n(&p1603_psci_done,1u,__ATOMIC_RELEASE);
+    say("p1603-psci: conduit=SMC_EL2_possible ver=0x%08x cpu_suspend=0x%08x(signed=%d,osi=%u,ext=%u) cpu_off=0x%08x sys_suspend=0x%08x stat_res=0x%08x aff_big0=0x%08x suspend_called=0\n",
+        ver,f_cs,(int32_t)f_cs,(int32_t)f_cs>=0?(f_cs&1u):0u,(int32_t)f_cs>=0?((f_cs>>1)&1u):0u,
+        f_co,f_ss,f_sr,aff);
+}
+static int p1603_psci_probe_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    unsigned done=__atomic_load_n(&p1603_psci_done,__ATOMIC_ACQUIRE);
+    uint32_t ver=done?p1603_psci_ver:UINT32_MAX,f_cs=done?p1603_psci_f_cs:UINT32_MAX;
+    uint32_t f_co=done?p1603_psci_f_co:UINT32_MAX,f_ss=done?p1603_psci_f_ss:UINT32_MAX;
+    uint32_t f_sr=done?p1603_psci_f_sr:UINT32_MAX,aff=done?p1603_psci_aff_big0:UINT32_MAX;
+    char out[320];
+    snprintf(out,sizeof(out),"version=1 done=%u ver=0x%08x cpu_suspend=0x%08x signed_cs=%d osi=%u ext=%u cpu_off=0x%08x sys_suspend=0x%08x stat_res=0x%08x aff_big0=0x%08x suspend_called=0",
+        done,ver,f_cs,(int32_t)f_cs,(int32_t)f_cs>=0?(f_cs&1u):0u,(int32_t)f_cs>=0?((f_cs>>1)&1u):0u,
+        f_co,f_ss,f_sr,aff);
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1603_psci_probe,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1603_psci_probe_sysctl,"A","P1603 Phase 3A read-only PSCI capability probe; never invokes suspend");
 static int p1278_active_stats_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     uint64_t boost_ns=0,burst_ns=0;
     absolutetime_to_nanoseconds(p1277_boost_span(),&boost_ns);

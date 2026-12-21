@@ -569,7 +569,15 @@ hi_pump(void)
     }
     hi_sample();
     hi_auto_tick();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{hi_pump();});
+    unsigned pump_s=s9_p1603_hi_pump_interval_s(
+        hi_time_us(),
+        __atomic_load_n(&hi_last_input,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&hi_home_ready,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&hi_gate_group,__ATOMIC_ACQUIRE)!=0,
+        __atomic_load_n(&hi_p124_until,__ATOMIC_ACQUIRE)!=0,
+        __atomic_load_n(&hi_p10_mode,__ATOMIC_ACQUIRE)!=0,
+        hi_auto_mode && hi_auto_state!=HI_AUTO_WAIT && hi_auto_state!=HI_AUTO_FINISHED && hi_auto_state!=HI_AUTO_ABORTED);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)pump_s*NSEC_PER_SEC),dispatch_get_main_queue(),^{hi_pump();});
 }
 static void
 hi_mark(unsigned stage)
@@ -675,5 +683,7 @@ hi_start(void)
         hi_event_hook_ok?1:0,HI_GROUPS,hi_auto_mode?1u:0u);
     say("hakios: p1601-clock-idle: active target=SBHClockApplicationIconImageView "
         "quiet_ms=3000 idle_cadence=minute fail_open=1\n");
+    say("hakios: p1603-hi-quiet: pump_idle_s=%u active_s=%u quiet_s=10\n",
+        (unsigned)P1603_HI_PUMP_IDLE_S,(unsigned)P1603_HI_PUMP_ACTIVE_S);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{hi_pump();});
 }

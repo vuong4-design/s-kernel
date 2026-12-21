@@ -1464,6 +1464,36 @@ int hakios_p1595_mif_set(uint32_t khz)
 	return err;
 }
 
+/* P1603 1B: Dedicated ACPM transport for qualified LITTLE CPUCL0 455 MHz
+ * deep-idle level (593.75 mV FVMAP). Preserves legacy hakios_acpm_request()
+ * P127544 interlock verbatim for all other callers. */
+int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4]);
+int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4])
+{
+	uint32_t cmd[4] = { 2u, khz, 0u, 0u };
+	int err;
+
+	if (khz != 455000u)
+		return EINVAL;
+	lck_mtx_lock(&acpm_lock);
+	if (!acpm_ready || !channels[HAKIOS_ACPM_CH_DVFS].usable ||
+	    p545_dvfs_uncertain || p149_dvfs_timeouts != 0) {
+		lck_mtx_unlock(&acpm_lock);
+		return ENXIO;
+	}
+	err = channels[HAKIOS_ACPM_CH_DVFS].buffer
+	    ? request_buffer(&channels[HAKIOS_ACPM_CH_DVFS], HAKIOS_ACPM_CH_DVFS, cmd)
+	    : request_queue(&channels[HAKIOS_ACPM_CH_DVFS], HAKIOS_ACPM_CH_DVFS, cmd);
+	lck_mtx_unlock(&acpm_lock);
+	if (answer) {
+		answer[0] = cmd[0];
+		answer[1] = cmd[1];
+		answer[2] = cmd[2];
+		answer[3] = cmd[3];
+	}
+	return err;
+}
+
 /* Diagnostic snapshot only. Caller is governor on a settled tick, never
  * inserted into the ACPM DVFS ladder or called from interrupt context.
  * Preserve both MIF reads even when the existing decoder returns zero. */

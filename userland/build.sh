@@ -517,7 +517,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
 			-o obj/libhakios.sb.dylib src/inject_sb.c
 		grep -aq 'p1599-poster-prewarm-v2:' obj/libhakios.sb.dylib || { echo 'build.sh: missing P1599 poster prewarm witness'; exit 1; }
-		grep -aq 'p1601-clock-idle:' obj/libhakios.sb.dylib || { echo 'build.sh: missing P1601 clock idle witness'; exit 1; }
+		grep -aq 'p1601-clock-idle:' obj/libhakios.sb.dylib
+grep -aq 'p1603-hi-quiet:' obj/libhakios.sb.dylib || { echo 'build.sh: missing P1601 clock idle witness'; exit 1; }
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lobjc \
