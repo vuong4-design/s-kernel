@@ -11,6 +11,7 @@
 #include "s9_hi_verified_policy.h"
 #include "s9_p9_clock_policy.h"
 #include "s9_p10_lock_policy.h"
+#include "s9_p1601_clock_idle.h"
 #define HI_GROUPS 48
 #define HI_CONTEXTS 40
 static bool hi_enabled, hi_event_hook_ok, hi_auto_mode;
@@ -29,7 +30,7 @@ static os_unfair_lock hi_group_lock = OS_UNFAIR_LOCK_INIT;
 static struct hi_group {
     char target[92], action[72];
     uint64_t callbacks, forwarded, cut, last_callbacks;
-    uint64_t last_tick_us, last_view_us, verified_cuts, p9_cuts, p10_clock_cuts, p10_anim_cuts;
+    uint64_t last_tick_us, last_view_us, verified_cuts, p9_cuts, p10_clock_cuts, p10_anim_cuts, p1601_clock_cuts;
     uint32_t requested_fps, instances;
 } hi_groups[HI_GROUPS];
 static unsigned hi_groups_used, hi_stage;
@@ -45,6 +46,7 @@ struct hi_proxy_data {
     SEL action;
     uint32_t group;
     uint64_t last_forward;
+    int64_t last_forward_minute;
     uint64_t last_checked;
     uint64_t verified_since;
     enum hi_view_status state;
@@ -219,7 +221,27 @@ hi_proxy_tick(id self,SEL cmd,id link)
         __atomic_fetch_add(&hi_groups[group-1].cut,1,__ATOMIC_RELAXED);
         return;
     }
+    int64_t p1601_minute=0;
+    if(exact_clock){
+        struct timespec rt={0,0};
+        clock_gettime(CLOCK_REALTIME,&rt);
+        p1601_minute=(int64_t)(rt.tv_sec/60);
+        bool manual_override=(trial && now<trial) || hi_verified_enabled ||
+            hi_p9_hidden_clock_enabled ||
+            __atomic_load_n(&hi_gate_group,__ATOMIC_ACQUIRE)!=0 ||
+            (hi_auto_mode && __atomic_load_n(&hi_auto_clock_gate,__ATOMIC_ACQUIRE));
+        if(s9_p1601_clock_should_skip(now,input,p->last_forward,
+            p->last_forward_minute,p1601_minute,
+            __atomic_load_n(&hi_home_ready,__ATOMIC_ACQUIRE),exact_clock,
+            target==(id)objc_getClass("SBHClockApplicationIconImageView"),
+            hi_event_hook_ok,manual_override)){
+            __atomic_fetch_add(&hi_groups[group-1].p1601_clock_cuts,1,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&hi_groups[group-1].cut,1,__ATOMIC_RELAXED);
+            return;
+        }
+    }
     p->last_forward=now;
+    if(exact_clock)p->last_forward_minute=p1601_minute;
     if(hi_p123_enabled && exact_clock){
         uint64_t stamp=mach_absolute_time(),zero=0;
         __atomic_compare_exchange_n(&hi_p123_first,&zero,stamp,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
@@ -417,15 +439,17 @@ hi_sample(void)
         uint64_t p9=__atomic_exchange_n(&g->p9_cuts,0,__ATOMIC_ACQ_REL);
         uint64_t p10clock=__atomic_exchange_n(&g->p10_clock_cuts,0,__ATOMIC_ACQ_REL);
         uint64_t p10anim=__atomic_exchange_n(&g->p10_anim_cuts,0,__ATOMIC_ACQ_REL);
+        uint64_t p1601clock=__atomic_exchange_n(&g->p1601_clock_cuts,0,__ATOMIC_ACQ_REL);
         g->last_callbacks=callbacks;
         if(callbacks || cut)
             say("hi: link=%u target=%s action=%s ticks_5s=%llu forwarded=%llu "
                 "cut=%llu fps_req=%u verified_cut=%llu p9_hidden_clock_cut=%llu "
-                "p10_lock_clock_cut=%llu p10_quiet_anim_cut=%llu\n",
+                "p10_lock_clock_cut=%llu p10_quiet_anim_cut=%llu p1601_clock_cut=%llu\n",
                 i+1,g->target,g->action,(unsigned long long)callbacks,
                 (unsigned long long)forwarded,(unsigned long long)cut,
                 g->requested_fps,(unsigned long long)verified,(unsigned long long)p9,
-                (unsigned long long)p10clock,(unsigned long long)p10anim);
+                (unsigned long long)p10clock,(unsigned long long)p10anim,
+                (unsigned long long)p1601clock);
     }
     if(hi_p123_enabled){
         uint64_t first=__atomic_exchange_n(&hi_p123_first,0,__ATOMIC_ACQ_REL);
@@ -649,5 +673,7 @@ hi_start(void)
         "autonomous_usb_independent=%u\n",
         hi_groups_used,hi_auto_mode?"autonomous_cross_over":"manual_forward_only",
         hi_event_hook_ok?1:0,HI_GROUPS,hi_auto_mode?1u:0u);
+    say("hakios: p1601-clock-idle: active target=SBHClockApplicationIconImageView "
+        "quiet_ms=3000 idle_cadence=minute fail_open=1\n");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{hi_pump();});
 }

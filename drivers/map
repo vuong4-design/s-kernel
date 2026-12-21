@@ -17,6 +17,7 @@ input/touch bsd/dev/hakios.s6sy761.c
 input/ssp bsd/dev/hakios.ssp.c
 input/ssp bsd/dev/hakios.bcm_shub.h
 input/ssp bsd/dev/hakios.p1555_mag.h
+input/ssp bsd/dev/hakios.p1601_shub.h
 virtio   bsd/dev/hakios.virtio_input.c
 
 storage/ufs bsd/dev/hakios.ufs.c
@@ -49,6 +50,7 @@ gpu/mali bsd/dev/hakios.p122_diag.h
 gpu/mali bsd/dev/hakios.mali_lab.h
 gpu/mali bsd/dev/hakios.p1596_gpu_shadow.h
 gpu/mali bsd/dev/hakios.p1597_gpu_idle.h
+gpu/mali bsd/dev/hakios.p1601_gpu_grace.h
 gpu/mali bsd/dev/hakios.p7_gpu_lab.h
 gpu/mali bsd/dev/hakios.p5_lab.h
 gpu/mali iokit/Kernel/hakios.mali.cpp

@@ -75,6 +75,7 @@
 #include "hakios.p1547_policy.h"
 #include "hakios.p1596_gpu_shadow.h"
 #include "hakios.p1597_gpu_idle.h"
+#include "hakios.p1601_gpu_grace.h"
 #include "hakios.p122_diag.h" /* pure read-only latency histogram and mode guards */
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -2704,6 +2705,9 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs,u
         unsigned next=p1596_gpu_shadow_profile
             ?p1597_gpu_grace_next(&p1542_gpu_long_streak,off_ns,gpu_wake_ns,wake_ns)
             :p1542_grace_next(&p1542_gpu_long_streak,off_ns,wake_ns);
+        if(p1596_gpu_shadow_profile){
+            next=p1601_gpu_grace_trim(next,input_quiet,off_ns,gpu_wake_ns,wake_ns);
+        }
         __atomic_store_n(&p1542_gpu_grace,next,__ATOMIC_RELEASE);
         hakios_p1542_present_arm(p1547_present_ticket(p1539_gpu_jobs));
         if (p1596_gpu_shadow_profile) {
@@ -2721,8 +2725,12 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs,u
     if(hold82)end83=mach_absolute_time();
     p1582_hold_end(P1582_SUBMIT,hold82);lck_mtx_unlock(&mali_job_lock);
     if(hold82)p1583_submit_account(hold82,wake83,setup83,wait83,end83,status);
-    if(log82)
+    if(log82){
+        static unsigned p1601_gpu_witnessed;
+        if(grace82==(unsigned)P1601_GPU_QUIET_GRACE_MS && !__atomic_exchange_n(&p1601_gpu_witnessed,1u,__ATOMIC_ACQ_REL))
+            say("p1601-gpu: quiet_grace_ms=%u floor=1500 interactive_preserved=1\n",grace82);
         say("p1542-gpu-job: ticket=%u off_at=%llu wake_begin=%llu wake_end=%llu job_end=%llu owner=%u queued=%llu fragment=%u input_quiet=%u next_grace=%u scope=first_completed_job_not_producer\n",ticket82,(unsigned long long)off_at,(unsigned long long)wake_begin,(unsigned long long)wake_end,(unsigned long long)job_end,owner,(unsigned long long)queued,(unsigned)fragment,(unsigned)input_quiet,grace82);
+    }
 	return status;
 }
 

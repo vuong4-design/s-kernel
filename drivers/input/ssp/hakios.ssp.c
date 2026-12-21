@@ -111,6 +111,9 @@ static inline void hakios_p126_diag_add(unsigned index,uint64_t count){(void)ind
 #include "hakios.thermal_provider.h"
 #include "hakios.p1555_mag.h"
 #include "hakios.p1592_thermal.h"
+#include "hakios.p1601_shub.h"
+extern bool hakios_p123_input_quiet(uint64_t now);
+static unsigned p1601_accel_stationary;
 #include "hakios.p1593_power.h"
 #include "hakios.p1547_policy.h"
 #include <sys/hakios.log.h>
@@ -967,6 +970,9 @@ text_rpc(const char *what, const uint8_t *d, uint16_t n)
 		text[k++] = d[i] >= 0x20 && d[i] < 0x7f ? (char)d[i] : '.';
 	}
 	text[k] = 0;
+	if (p1601_hub_text_suppress(hakios_p1568_requested(), hakios_p152_ready(), log_frames != 0, what, text)) {
+		return;
+	}
 	say("shub: hub %s: %s\n", what, text);
 }
 
@@ -1638,6 +1644,11 @@ convert(const struct shub_sample *s, struct hakios_sensor_sample *o)
 			o->v[1] = fake_v[1];
 			o->v[2] = fake_v[2];
 		}
+		{
+			static struct p1601_accel_motion p1601_motion;
+			bool still = p1601_accel_sample(&p1601_motion, o->v[0], o->v[1], o->v[2], now_ns());
+			__atomic_store_n(&p1601_accel_stationary, still ? 1u : 0u, __ATOMIC_RELEASE);
+		}
 		return true;
 	case SSP_GYRO:
 		o->type = HAKIOS_SENSOR_GYRO;
@@ -1735,6 +1746,8 @@ struct hakios_sensor_rate {             /* one write() record; the same in userl
 extern int hakios_display_requested_on(void);
 static uint32_t p12_shub_request,p12_shub_fault,p12_shub_active,p12_shub_changes,p12_shub_restores;
 static uint32_t p12_shub_saved[2],p12_shub_restore_attempts[2];
+static uint32_t p1601_accel_saved,p1601_accel_restore_attempts;
+static unsigned p1601_accel_active,p1601_accel_logs;
 static uint64_t p143_mag_until;
 static uint32_t p143_mag_request,p143_mag_owns,p143_reader_backboard;
 static uint64_t p1555_mag_quiet_until;
@@ -2397,6 +2410,7 @@ apply_rates(void)
     unsigned active=__atomic_load_n(&p12_shub_active,__ATOMIC_ACQUIRE);
     if(active&1u)pending&=~(1ull<<SSP_GYRO);
     if(active&2u)pending&=~(1ull<<SSP_MAG);
+    if(__atomic_load_n(&p1601_accel_active,__ATOMIC_ACQUIRE))pending&=~(1ull<<SSP_ACCEL);
 	rate_pending &= ~pending;
 	memcpy(want, rate_ms, sizeof(want));
 	lck_mtx_unlock(&shub_lock);
@@ -2560,6 +2574,61 @@ static void p12_shub_step(void){
         }
     }
     if(p1555_mag_auto && !__atomic_load_n(&p143_mag_request,__ATOMIC_ACQUIRE) && !p12_shub_saved[1])p1555_mag_auto=false;
+    /* P1601 Package 2A: stationary Screen-ON/idle accelerometer rate reduction (20 -> 200 ms).
+     * Independent of P1555/P1592/P1593 SSP_MAG; instant restore on touch, motion, or new reader. */
+    {
+        lck_mtx_lock(&shub_lock);
+        uint32_t req_acc = (!rates_made || rate_ms[SSP_ACCEL] == HAKIOS_SENSOR_RATE_BOOT)
+            ? (uint32_t)P1601_ACCEL_BOOT_SENTINEL : rate_ms[SSP_ACCEL];
+        bool sole_bb = (q_readers == 1 && p143_reader_backboard);
+        bool cmd_busy = (rate_pending != 0) || console_cmd_pending || console_want_on || console_want_off;
+        bool gnss_busy = p1593_mag_gnss_busy(deny);
+        lck_mtx_unlock(&shub_lock);
+        uint32_t cur_acc = __atomic_load_n(&p127_shub_rate[SSP_ACCEL], __ATOMIC_RELAXED);
+        bool acc_quiet = p1601_accel_idle_eligible(
+            p1592_mag_profile != 0, hakios_p152_ready(), (deny & 2u) != 0,
+            sole_bb, gnss_busy, cmd_busy,
+            hakios_p123_input_quiet(mach_absolute_time()),
+            __atomic_load_n(&p1601_accel_stationary, __ATOMIC_ACQUIRE) != 0,
+            req_acc, (ssp.enabled & (1ull << SSP_ACCEL)) != 0,
+            cur_acc, p1601_accel_saved != 0);
+        if (p1601_accel_saved) {
+            if (!acc_quiet && p1601_accel_restore_attempts < 3u) {
+                uint8_t ab[10] = { SSP_ACCEL };
+                shub_put32(ab + 1, p1601_accel_saved);
+                bool rok = ssp_cmd(SSP_CHANGE_DELAY, SSP_AP2HUB_WRITE, 0, ab, sizeof(ab));
+                if (!rok) {
+                    uint8_t rb[5] = { SSP_ACCEL, 0, 0, 0, 0 };
+                    if (ssp_cmd(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, 0, rb, 5)) ssp.enabled &= ~(1ull << SSP_ACCEL);
+                    rok = sensor_on(SSP_ACCEL, p1601_accel_saved);
+                }
+                if (rok) {
+                    uint32_t restored_ms = p1601_accel_saved;
+                    __atomic_store_n(&p127_shub_rate[SSP_ACCEL], restored_ms, __ATOMIC_RELAXED);
+                    p1601_accel_saved = 0;
+                    p1601_accel_restore_attempts = 0;
+                    __atomic_store_n(&p1601_accel_active, 0u, __ATOMIC_RELEASE);
+                    if (__atomic_fetch_add(&p1601_accel_logs, 1u, __ATOMIC_RELAXED) < 16u)
+                        say("p1601-shub: accel restored=%ums\n", restored_ms);
+                } else {
+                    p1601_accel_restore_attempts++;
+                    __atomic_store_n(&p12_shub_fault, 1, __ATOMIC_RELEASE);
+                }
+            }
+        } else if (acc_quiet) {
+            uint8_t ab[10] = { SSP_ACCEL };
+            shub_put32(ab + 1, (uint32_t)P1601_ACCEL_IDLE_MS);
+            p1601_accel_saved = cur_acc;
+            __atomic_store_n(&p1601_accel_active, 1u, __ATOMIC_RELEASE);
+            if (ssp_cmd(SSP_CHANGE_DELAY, SSP_AP2HUB_WRITE, 0, ab, sizeof(ab))) {
+                __atomic_store_n(&p127_shub_rate[SSP_ACCEL], (uint32_t)P1601_ACCEL_IDLE_MS, __ATOMIC_RELAXED);
+                if (__atomic_fetch_add(&p1601_accel_logs, 1u, __ATOMIC_RELAXED) < 16u)
+                    say("p1601-shub: accel idle=%ums (saved=%ums) stationary=1 quiet=1\n", (unsigned)P1601_ACCEL_IDLE_MS, p1601_accel_saved);
+            } else {
+                __atomic_store_n(&p12_shub_fault, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
     __atomic_store_n(&p13_shub_at,mach_absolute_time(),__ATOMIC_RELEASE);
 }
 /* Single bounded boot-rate MAG experiment; no claim that the shared
