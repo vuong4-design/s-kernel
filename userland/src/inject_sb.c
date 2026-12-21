@@ -409,7 +409,6 @@ poster_prewarm_criteria(id self, SEL selector, long update)
 		bool before_sleep = xpc_dictionary_get_bool(criteria, P1599_XPC_REQUIRE_SCREEN_SLEEP);
 		bool before_fg = xpc_dictionary_get_bool(criteria, P1599_XPC_RUN_ON_APP_FG);
 		bool before_bat = xpc_dictionary_get_bool(criteria, P1599_XPC_ALLOW_BATTERY);
-		const char *before_prio = xpc_dictionary_get_string(criteria, P1599_XPC_PRIORITY);
 		int64_t after_delay, after_grace;
 		bool after_sleep, after_fg, after_bat;
 		const char *after_prio;
@@ -428,13 +427,13 @@ poster_prewarm_criteria(id self, SEL selector, long update)
 		after_bat = xpc_dictionary_get_bool(criteria, P1599_XPC_ALLOW_BATTERY);
 		after_prio = xpc_dictionary_get_string(criteria, P1599_XPC_PRIORITY);
 		say("hakios: p1599-poster-prewarm-v2: update=0 Delay %lld->%lld GracePeriod %lld->%lld "
-		    "RequireScreenSleep %d->%d RunOnAppForeground %d->%d AllowBattery %d->%d Priority %s->%s\n",
+		    "RequireScreenSleep %d->%d RunOnAppForeground %d->%d AllowBattery %d->%d Priority %s\n",
 		    (long long)before_delay, (long long)after_delay,
 		    (long long)before_grace, (long long)after_grace,
 		    before_sleep ? 1 : 0, after_sleep ? 1 : 0,
 		    before_fg ? 1 : 0, after_fg ? 1 : 0,
 		    before_bat ? 1 : 0, after_bat ? 1 : 0,
-		    before_prio ? before_prio : "none", after_prio ? after_prio : "none");
+		    after_prio ? after_prio : "none");
 	}
 	return criteria;
 }
