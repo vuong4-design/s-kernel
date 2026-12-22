@@ -1027,7 +1027,8 @@ cpu_idle(void)
 #if defined(GENERIC_PSCI_SMP)
 		int p1605_slot = p1605_big_core_slot(cpu_data_ptr->cpu_phys_id);
 		if (__improbable(p1605_slot >= 0 &&
-		    __atomic_load_n(&hakios_p1605_3b2.armed, __ATOMIC_ACQUIRE) != 0u &&
+		    (__atomic_load_n(&hakios_p1605_3b2.armed, __ATOMIC_ACQUIRE) &
+		     p1605_big_slot_bit((uint32_t)p1605_slot)) != 0u &&
 		    __atomic_load_n(&hakios_p1605_3b2.done, __ATOMIC_ACQUIRE) == 0u &&
 		    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u)) {
 			uint32_t slot = (uint32_t)p1605_slot;

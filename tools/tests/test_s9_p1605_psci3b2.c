@@ -252,6 +252,36 @@ int main(void) {
     assert(!p1605_want_big_c2(true, true, 0u, -1, true));
     assert(!p1605_want_big_c2(true, true, 0u, 2, true));
 
+    /* P1605-v9 / P1606 Step 1 (GPU DVS 700 mV floor + 37.5 mV margin) & Step 2 (Thermal BIG core cap + per-slot C2 mask) */
+    assert(p1606_gpu_dvs_uv_valid(600000u));
+    assert(p1606_gpu_dvs_uv_valid(662500u));
+    assert(p1606_gpu_dvs_uv_valid(706250u));
+    assert(!p1606_gpu_dvs_uv_valid(0u));
+    assert(!p1606_gpu_dvs_uv_valid(500000u));
+    assert(!p1606_gpu_dvs_uv_valid(925000u));
+    assert(p1606_gpu_dvs_vsel(600000u) == 0x40u); /* 700.00 mV @ 260 MHz */
+    assert(p1606_gpu_dvs_vsel(662500u) == 0x40u); /* 700.00 mV @ 455 MHz */
+    assert(p1606_gpu_dvs_vsel(700000u) == 0x46u); /* 737.50 mV @ 572 MHz */
+    assert(p1606_gpu_dvs_vsel(706250u) == 0x47u); /* 743.75 mV @ 598 MHz */
+    assert(p1606_gpu_dvs_vsel(950000u) == 0x68u); /* clamped <= 950 mV */
+
+    assert(p1606_therm_big_core_cap(0u, 4u) == 4u);
+    assert(p1606_therm_big_core_cap(1u, 4u) == 4u);
+    assert(p1606_therm_big_core_cap(2u, 4u) == 2u);
+    assert(p1606_therm_big_core_cap(3u, 4u) == 2u);
+    assert(p1606_therm_big_core_cap(4u, 4u) == 1u);
+    assert(p1606_therm_big_core_cap(4u, 0u) == 0u);
+
+    assert(p1605_want_big_c2_mask(true, true, 0u, 0u, 1, true) == 0xfu);
+    assert(p1605_want_big_c2_mask(true, true, 0u, 0u, 0, true) == 0xfu);
+    assert(p1605_want_big_c2_mask(true, false, 4u, 0u, 1, true) == 0x0u);
+    assert(p1605_want_big_c2_mask(true, false, 2u, 0u, 1, true) == 0xcu); /* BIG2..BIG3 in C2 */
+    assert(p1605_want_big_c2_mask(true, false, 1u, 0u, 1, true) == 0xeu); /* BIG1..BIG3 in C2 */
+    assert(p1605_want_big_c2_mask(true, false, 3u, 0u, 1, true) == 0x8u); /* BIG3 only */
+    assert(p1605_want_big_c2_mask(true, false, 2u, 0u, 0, false) == 0x0u); /* init waits for screen-ON */
+    assert(p1605_want_big_c2_mask(true, false, 2u, 0u, 1, false) == 0xcu);
+    assert(p1605_want_big_c2_mask(true, false, 2u, 1u, 1, true) == 0x0u); /* cpu_exit_mask blocks */
+
     printf("PASS test_s9_p1605_psci3b2\n");
     return 0;
 }

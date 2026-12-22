@@ -267,19 +267,81 @@ struct hakios_p1605_3b2_state {
     struct hakios_p1605_core_state cores[P1605_BIG_CORES];
 };
 
-/* P1605-v8: First-time MMIO/trampoline setup still waits for screen-ON boot
- * settle (display_requested_on == 1). Once initialized, allow core-only C2 on
- * BIG0..BIG3 during BOTH screen-ON (1) and screen-OFF (0) idle whenever BIG is
- * soft-parked and no CPU exit is in progress. */
+/* P1605-v8/v9: First-time MMIO/trampoline setup waits for screen-ON boot settle
+ * (display_requested_on == 1). Once initialized, allow core-only C2 on parked
+ * BIG cores during BOTH screen-ON (1) and screen-OFF (0) idle, as well as
+ * thermal-throttled upper BIG slots (BIG2..3 at L2/L3, BIG1..3 at L4). */
+enum {
+    P1606_GPU_DVS_FLOOR_UV = 700000u,  /* 700 mV floor (+100 mV over 600 mV APM @ 260 MHz) */
+    P1606_GPU_DVS_MARGIN_UV = 37500u,  /* +37.5 mV safety margin over Samsung APM table */
+    P1606_GPU_DVS_MIN_APM_UV = 550000u,
+    P1606_GPU_DVS_MAX_APM_UV = 900000u,
+    P1606_GPU_DVS_MIN_VSEL = 0x40u     /* 300 + 64 * 6.25 = 700 mV */
+};
+
+static inline bool
+p1606_gpu_dvs_uv_valid(uint32_t apm_uv)
+{
+    return apm_uv >= (uint32_t)P1606_GPU_DVS_MIN_APM_UV &&
+           apm_uv <= (uint32_t)P1606_GPU_DVS_MAX_APM_UV &&
+           (apm_uv + (uint32_t)P1606_GPU_DVS_MARGIN_UV) <= 950000u;
+}
+
+static inline uint8_t
+p1606_gpu_dvs_vsel(uint32_t apm_uv)
+{
+    uint32_t uv = apm_uv + (uint32_t)P1606_GPU_DVS_MARGIN_UV;
+    if (uv < (uint32_t)P1606_GPU_DVS_FLOOR_UV)
+        uv = (uint32_t)P1606_GPU_DVS_FLOOR_UV;
+    if (uv > 950000u)
+        uv = 950000u;
+    uint32_t vsel = (uv - 300000u + 6249u) / 6250u;
+    if (vsel < (uint32_t)P1606_GPU_DVS_MIN_VSEL)
+        vsel = (uint32_t)P1606_GPU_DVS_MIN_VSEL;
+    if (vsel > 0x68u)
+        vsel = 0x68u;
+    return (uint8_t)vsel;
+}
+
+/* Thermal BIG recommended-core cap using P1592's hysteresis-protected ladder:
+ * L0/L1 (<75 C): 4 BIG; L2/L3 (75..84 C): 2 BIG (BIG2..3 enter C2);
+ * L4 (>=85 C): 1 BIG (BIG1..3 enter C2). */
+static inline uint32_t
+p1606_therm_big_core_cap(unsigned therm_level, uint32_t all_big_cores)
+{
+    if (all_big_cores == 0u)
+        return 0u;
+    if (therm_level >= 4u)
+        return (all_big_cores > 1u) ? 1u : all_big_cores;
+    if (therm_level >= 2u)
+        return (all_big_cores > 2u) ? 2u : all_big_cores;
+    return all_big_cores;
+}
+
+static inline uint32_t
+p1605_want_big_c2_mask(bool p152_ready, bool big_parked, uint32_t active_big_cores,
+    uint32_t cpu_exit_mask, int display_requested_on, bool mmio_ready)
+{
+    if (!p152_ready || cpu_exit_mask != 0u)
+        return 0u;
+    if (display_requested_on != 1 && display_requested_on != 0)
+        return 0u;
+    if (!mmio_ready && display_requested_on != 1)
+        return 0u;
+    if (big_parked || active_big_cores == 0u)
+        return 0xfu;
+    if (active_big_cores >= P1605_BIG_CORES)
+        return 0u;
+    return 0xfu & ~((1u << active_big_cores) - 1u);
+}
+
 static inline bool
 p1605_want_big_c2(bool p152_ready, bool big_parked, uint32_t cpu_exit_mask,
     int display_requested_on, bool mmio_ready)
 {
-    if (!p152_ready || !big_parked || cpu_exit_mask != 0u)
-        return false;
-    if (!mmio_ready && display_requested_on != 1)
-        return false;
-    return (display_requested_on == 1 || display_requested_on == 0);
+    return p1605_want_big_c2_mask(p152_ready, big_parked,
+        big_parked ? 0u : P1605_BIG_CORES, cpu_exit_mask,
+        display_requested_on, mmio_ready) != 0u;
 }
 
 static inline int

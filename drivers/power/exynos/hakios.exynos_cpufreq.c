@@ -1239,9 +1239,9 @@ p1605_3b2_fast_tick(uint64_t now)
         return;
     }
     static struct hakios_p1605_wake_watch w[P1605_BIG_CORES] = {{0}};
-    bool want = p1605_want_big_c2(hakios_p152_ready() != 0, p1592_park.parked,
-        hakios_cpu_exit_mask, hakios_display_requested_on(), true);
-    bool arm_any = want;
+    uint32_t want_mask = p1605_want_big_c2_mask(hakios_p152_ready() != 0, p1592_park.parked,
+        big_cores, hakios_cpu_exit_mask, hakios_display_requested_on(), true);
+    uint32_t arm_mask = 0u;
     bool any_in_c2 = false;
     for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
         struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[s];
@@ -1249,13 +1249,14 @@ p1605_3b2_fast_tick(uint64_t now)
         if (in_c2) any_in_c2 = true;
         uint32_t cur_seq = __atomic_load_n(&cs->attempts, __ATOMIC_ACQUIRE);
         uint64_t dl = __atomic_load_n(&cs->c2_deadline, __ATOMIC_ACQUIRE);
-        if (in_c2 && !want)
+        bool want_s = (want_mask & (1u << s)) != 0u;
+        if (in_c2 && !want_s)
             cs->want_dropped_in_c2++;
         bool arm_s = false;
-        uint32_t act = p1605_fast_wake_step(want, true, false, in_c2, cur_seq, now, dl,
+        uint32_t act = p1605_fast_wake_step(want_s, true, false, in_c2, cur_seq, now, dl,
             hakios_p1605_3b2.wake_retry1_ticks, hakios_p1605_3b2.wake_retry2_ticks,
             hakios_p1605_3b2.wake_timeout_ticks, &w[s], &arm_s);
-        if (!arm_s) arm_any = false;
+        if (arm_s) arm_mask |= (1u << s);
         if (act & (P1605_WAKE_UNPARK_SGI | P1605_WAKE_TIMER_SGI | P1605_WAKE_RETRY_SGI)) {
             __atomic_store_n(&cs->sup_woke_seq, cur_seq, __ATOMIC_RELEASE);
             gic_v3_irq_signal(P1605_TARGET_BIG0_PHYS + s);
@@ -1303,8 +1304,8 @@ p1605_3b2_fast_tick(uint64_t now)
             return;
         }
     }
-    bool pinned = p1605_3b2_pin_little(arm_any || any_in_c2);
-    __atomic_store_n(&hakios_p1605_3b2.armed, (arm_any && pinned) ? 1u : 0u, __ATOMIC_RELEASE);
+    bool pinned = p1605_3b2_pin_little(arm_mask != 0u || any_in_c2);
+    __atomic_store_n(&hakios_p1605_3b2.armed, pinned ? arm_mask : 0u, __ATOMIC_RELEASE);
 }
 static void
 p1605_3b2_tick(void)
@@ -1325,9 +1326,9 @@ p1605_3b2_tick(void)
         __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE);
     if (!done) {
         bool mmio_ready = (__atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) != 0u);
-        uint32_t want = p1605_want_big_c2(hakios_p152_ready() != 0, p1592_park.parked,
-            hakios_cpu_exit_mask, hakios_display_requested_on(), mmio_ready) ? 1u : 0u;
-        if (want && !hakios_p1605_3b2.mmio_ready && !hakios_p1605_3b2.mmio_err) {
+        uint32_t want_mask = p1605_want_big_c2_mask(hakios_p152_ready() != 0, p1592_park.parked,
+            big_cores, hakios_cpu_exit_mask, hakios_display_requested_on(), mmio_ready);
+        if (want_mask != 0u && !hakios_p1605_3b2.mmio_ready && !hakios_p1605_3b2.mmio_err) {
             vm_offset_t pe = ml_io_map(P1605_PMU_EVT_PAGE_PA, 0x1000);
             vm_offset_t bid = ml_io_map(P1605_INTR_BID_PA, 0x1000);
             vm_offset_t gicd = ml_io_map(P1605_GICD_PA, 0x1000);
@@ -1371,7 +1372,7 @@ p1605_3b2_tick(void)
                 hakios_p1605_3b2.resume_idle_pa = rpa;
                 __atomic_store_n(&hakios_p1605_3b2.mmio_ready, 1u, __ATOMIC_RELEASE);
                 bool pinned = p1605_3b2_pin_little(true);
-                __atomic_store_n(&hakios_p1605_3b2.armed, pinned ? 1u : 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&hakios_p1605_3b2.armed, pinned ? want_mask : 0u, __ATOMIC_RELEASE);
             } else {
                 hakios_p1605_3b2.mmio_err = 1u;
                 __atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
@@ -1465,13 +1466,13 @@ p1605_3b2_tick(void)
                     thits_tot += td.hits;
                     cms[s] = p1605_core_c2_ms(cs, NULL);
                 }
-                say("p1605-3b2-stress: att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u thits=%llu pmu4=%u/%u off4=%u/%u noncpu=0x%x\n",
+                say("p1605-3b2-stress: att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u thits=%llu pmu4=%u/%u off4=%u/%u rec=%u noncpu=0x%x\n",
                     att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
                     rok, iok, err, to, nat, tmr, unp, rty,
                     (unsigned long long)thits_tot,
                     hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
                     hakios_p1605_3b2.pmu_disp_off_all4_off_samples, hakios_p1605_3b2.pmu_disp_off_all4_samples,
-                    hakios_p1605_3b2.pmu_noncpu_last);
+                    big_cores, hakios_p1605_3b2.pmu_noncpu_last);
                 say("p1605-3b2-c2ms: b0=%llums(%u/%u) b1=%llums(%u/%u) b2=%llums(%u/%u) b3=%llums(%u/%u) th=%llu/%llu/%llu/%llu\n",
                     (unsigned long long)cms[0], hakios_p1605_3b2.cores[0].pmu_off_samples, hakios_p1605_3b2.cores[0].pmu_samples,
                     (unsigned long long)cms[1], hakios_p1605_3b2.cores[1].pmu_off_samples, hakios_p1605_3b2.cores[1].pmu_samples,
@@ -1571,11 +1572,11 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
     hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
     char out[1024];
-    snprintf(out,sizeof(out),"version=8 armed=%u done=%u tripped=%u trip_slot=%u pin_lit=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
+    snprintf(out,sizeof(out),"version=9 armed=0x%x done=%u tripped=%u trip_slot=%u pin_lit=%u rec=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
         __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.tripped,__ATOMIC_ACQUIRE),
-        hakios_p1605_3b2.trip_slot, p1605_gov_pinned_lit ? 1u : 0u, in_mask,
+        hakios_p1605_3b2.trip_slot, p1605_gov_pinned_lit ? 1u : 0u, big_cores, in_mask,
         att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
         rok, iok, err, to, nat, tmr, unp, rty,
         hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
@@ -2865,10 +2866,12 @@ ramp_raise(uint64_t now)
 static void
 boost(uint64_t now)
 {
-	if (p1463_repair_boot && p1568_on && big_cores < SCION_BIG_CORES &&
+	uint32_t wake_cores = p1603_on ?
+	    p1606_therm_big_core_cap(p1592_therm.level, SCION_BIG_CORES) : SCION_BIG_CORES;
+	if (p1463_repair_boot && p1568_on && big_cores < wake_cores &&
 	    (interactive(now) || __atomic_load_n(&fingers, __ATOMIC_ACQUIRE) != 0)) {
 		p1592_idle_force_unpark(&p1592_park);
-		cores_set(SCION_BIG_CORES, now);
+		cores_set(wake_cores, now);
 		if (p1605_big_c2_busy())
 			p1605_3b2_fast_tick(now);
 		__atomic_store_n(&p1592_pub_unparks, p1592_park.unparks, __ATOMIC_RELAXED);
@@ -2895,7 +2898,9 @@ boost(uint64_t now)
 static bool
 boost_due(uint64_t now)
 {
-	if (p1463_repair_boot && p1568_on && big_cores < SCION_BIG_CORES &&
+	uint32_t wake_cores = p1603_on ?
+	    p1606_therm_big_core_cap(p1592_therm.level, SCION_BIG_CORES) : SCION_BIG_CORES;
+	if (p1463_repair_boot && p1568_on && big_cores < wake_cores &&
 	    (interactive(now) || __atomic_load_n(&fingers, __ATOMIC_ACQUIRE) != 0)) {
 		return true;
 	}
@@ -3317,6 +3322,11 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 		        p1566_fg[0] <= (uint32_t)P1593_FG_IDLE_MAX_LOAD &&
 		        p1566_fg[1] <= (uint32_t)P1593_FG_IDLE_MAX_LOAD) {
 		        __atomic_fetch_add(&p1593_bg_storm_clamps, 1u, __ATOMIC_RELAXED);
+		    }
+		    if (p1603_on) {
+		        uint32_t therm_cap = p1606_therm_big_core_cap(p1592_therm.level, SCION_BIG_CORES);
+		        if (stock_cores > therm_cap)
+		            stock_cores = therm_cap;
 		    }
 		    __atomic_store_n(&p1592_pub_parks, p1592_park.parks, __ATOMIC_RELAXED);
 		    __atomic_store_n(&p1592_pub_unparks, p1592_park.unparks, __ATOMIC_RELAXED);

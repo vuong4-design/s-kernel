@@ -76,6 +76,7 @@
 #include "hakios.p1596_gpu_shadow.h"
 #include "hakios.p1597_gpu_idle.h"
 #include "hakios.p1601_gpu_grace.h"
+#include "hakios.p1605_psci3b2.h"
 #include "hakios.p122_diag.h" /* pure read-only latency histogram and mode guards */
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -316,6 +317,7 @@ static bool gov_rebase(void);
 /* Rev7: explicit permission, runtime opt-in only. Never alias boot VSEL. */
 static uint32_t p1277_gpu_dvs, p1277_dvs_live, p1277_dvs_failed;
 static bool gov_dvs; /* shared with early power-off rollback */
+static bool p1606_gpu_dvs_active; /* P1606 conservative 700mV-floor GPU DVS coexisting with g3d_sleep */
 static uint32_t p1277_dvs_high_count, p1277_dvs_rebase_count, p1277_dvs_last_vsel;
 static uint32_t p12_dvs_floor_uv=850000u,p12_dvs_wake0,p12_dvs_850_ok;
 static uint32_t p12_rail_valid,p12_rail_vsel,p12_floor_policy,p12_floor_effective;
@@ -1571,6 +1573,7 @@ g3d_power_on(void)
         g3d_lab_wake_failed++;g3d_lab_trip(5);
         __atomic_store_n(&p11_dma_uncertain,1,__ATOMIC_RELEASE);
         if(p1277_dvs_live){p1277_dvs_failed=1;p1277_dvs_live=0;gov_dvs=false;}
+        if(p1606_gpu_dvs_active){p1606_gpu_dvs_active=false;gov_dvs=false;}
         return false;
     }
 	gpu_answered = true;
@@ -2661,6 +2664,7 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs,u
          * and never reset at an unverified low rail. */
         if(p1277_dvs_live){
             g3d_lab_job_faults++;g3d_lab_trip(6);
+            if(p1606_gpu_dvs_active){p1606_gpu_dvs_active=false;gov_dvs=false;if(acpm_ok && b6out_known)(void)rail_set(B6OUT_950MV);}
             lck_mtx_unlock(&mali_lock);
             bool high=p1277_dvs_fallback_locked();
             lck_mtx_lock(&mali_lock);
@@ -3457,6 +3461,7 @@ gov_set(unsigned level)
     if (switched && gov_dvs && level < gov_level && gov_vsel(level)<gov_vsel(gov_level)) {
         if (!rail_set(gov_vsel(level))) {
             gov_dvs=false;
+            p1606_gpu_dvs_active=false;
             if (!rail_set(B6OUT_950MV)) {
                 g3d_lab_gpu_safe=false;
                 __atomic_store_n(&p1272_live,0,__ATOMIC_RELEASE);
@@ -3475,6 +3480,7 @@ gov_set(unsigned level)
         gov_on=false;
         if(gov_dvs) {
             gov_dvs=false;
+            p1606_gpu_dvs_active=false;
             if(!p1272_power_present() || !rail_set(B6OUT_950MV)) {
                 g3d_lab_gpu_safe=false;
                 __atomic_store_n(&p1272_live,0,__ATOMIC_RELEASE);
@@ -3727,7 +3733,7 @@ gov_rebase(void)
     if (gov_level >= GOV_LEVELS) {
         gov_on=false;
         if(p1277_dvs_live)return p1277_dvs_fallback_locked();
-        if(gov_dvs){gov_dvs=false;return rail_set(B6OUT_950MV);}
+        if(gov_dvs){gov_dvs=false;p1606_gpu_dvs_active=false;return rail_set(B6OUT_950MV);}
         return true;
     }
     if (p1277_dvs_live) {
@@ -3744,9 +3750,10 @@ gov_rebase(void)
             (unsigned long long)p12_rail_at,p1277_dvs_rebase_count,g3d_rates[gov_level].mhz,
             p12_rail_vsel,p12_rail_valid,p1277_dvs_last_vsel);
     } else if (gov_dvs) {
-        /* Legacy DVS too must not index an unknown OPP after power-on. */
+        /* Legacy / P1606 DVS too must not index an unknown OPP after power-on. */
         if (gov_level >= GOV_LEVELS || !rail_set(gov_vsel(gov_level))) {
             gov_dvs=false;
+            p1606_gpu_dvs_active=false;
             if (!rail_set(B6OUT_950MV)) return false;
         }
     }
@@ -3875,15 +3882,18 @@ g3d_idle_gate(void)
 	}
 	/* Rev7: every reset during the OFF path also needs the high rail.
 	 * g3d_lab_mv remains the legacy manual-test sentinel, not live VSEL. */
-	if (p1277_dvs_live) {
+	if (p1277_dvs_live || p1606_gpu_dvs_active) {
 		if (!p1272_power_present() || !rail_set(B6OUT_950MV)) {
-			(void)p1277_dvs_fallback_locked();
+			if (p1277_dvs_live) (void)p1277_dvs_fallback_locked();
+			else { p1606_gpu_dvs_active=false; gov_dvs=false; (void)rail_set(B6OUT_950MV); }
 			p1582_hold_end(P1582_GATE,hold82);lck_mtx_unlock(&mali_job_lock);
 			return;
 		}
 		rail_changed=true;
-		p1277_dvs_last_vsel=B6OUT_950MV;
-		p1277_dvs_high_count++;
+		if (p1277_dvs_live) {
+			p1277_dvs_last_vsel=B6OUT_950MV;
+			p1277_dvs_high_count++;
+		}
 	}
     if(p1542_gpu_adaptive && p1539_gpu_lease && p1539_gpu_jobs)p1542_gpu_present_finish(p1539_gpu_jobs);
 	say("g3d-lab: OFF candidate mode=%u idle=%ums job_age=%llums frame_age=%llums queue=0\n",
@@ -3917,6 +3927,11 @@ g3d_idle_gate(void)
 		 * until a new boot; retain the verified stock rail. */
 		if (p1277_dvs_live && !p1277_dvs_fallback_locked()) {
 			p1582_hold_end(P1582_GATE,hold82);lck_mtx_unlock(&mali_job_lock); return;
+		}
+		if (p1606_gpu_dvs_active && (gov_level >= GOV_LEVELS || !rail_set(gov_vsel(gov_level)))) {
+			p1606_gpu_dvs_active = false;
+			gov_dvs = false;
+			(void)rail_set(B6OUT_950MV);
 		}
 		if (!g3d_lab_gpu_safe && g3d_lab_protection_ok && p1272_power_present()) {
 			/* A reset may have run before DTZPC SAVE refused.
@@ -4712,6 +4727,49 @@ hakios_mali_reclaim_safe(uint64_t seq)
         (!seq || hakios_mali_wait(seq,0));
 }
 
+/* P1606 Step 1: conservative active GPU DVS (700 mV floor + 37.5 mV APM margin)
+ * that coexists with P1597/P12 g3d_sleep (always raises BUCK6 to 950 mV before
+ * power-off reset and during power-on, then rebases to gov_vsel() on wake). */
+static void
+p1606_gpu_dvs_start(void)
+{
+	if (!p1596_gpu_shadow_profile || mali_dvs)
+		return;
+	lck_mtx_lock(&mali_job_lock);
+	bool ok = !p1277_dvs_live && !gov_dvs && gov_on && mali_acpm && acpm_ok &&
+	    b6out_known && g3d_awake && g3d_lab_gpu_safe && g3d_lab_mv == 950 &&
+	    !g3d_lab_fault && gov_level < GOV_LEVELS;
+	for (unsigned i = 0; ok && i < GOV_LEVELS; i++) {
+		if (!p1606_gpu_dvs_uv_valid(g3d_rates[i].uv))
+			ok = false;
+	}
+	if (ok) {
+		uint32_t old_margin = mali_dvs_margin, old_floor = mali_dvs_floor;
+		mali_dvs_margin = P1606_GPU_DVS_MARGIN_UV;
+		mali_dvs_floor = P1606_GPU_DVS_FLOOR_UV;
+		uint8_t vsel = gov_vsel(gov_level);
+		if (vsel >= P1606_GPU_DVS_MIN_VSEL && vsel <= B6OUT_MOST && rail_set(vsel)) {
+			gov_dvs = true;
+			p1606_gpu_dvs_active = true;
+			rail_changed = true;
+			say("p1606-gpu-dvs: enabled=1 floor_mv=%u margin_uv=%u cur_mhz=%u cur_mv=%u\n",
+			    P1606_GPU_DVS_FLOOR_UV / 1000u, P1606_GPU_DVS_MARGIN_UV,
+			    g3d_rates[gov_level].mhz, 300u + (uint32_t)vsel * 25u / 4u);
+			for (unsigned i = 0; i < GOV_LEVELS; i++) {
+				uint8_t lv = gov_vsel(i);
+				say("p1606-gpu-dvs: opp %u MHz -> B6OUT %#x (%u mV, apm %u uV)\n",
+				    g3d_rates[i].mhz, lv, 300u + (uint32_t)lv * 25u / 4u, g3d_rates[i].uv);
+			}
+		} else {
+			mali_dvs_margin = old_margin;
+			mali_dvs_floor = old_floor;
+			(void)rail_set(B6OUT_950MV);
+			say("p1606-gpu-dvs: enabled=0 reason=rail_set_failed fallback_mv=950\n");
+		}
+	}
+	lck_mtx_unlock(&mali_job_lock);
+}
+
 /* Runs the steps, then reports once a minute what the GPU has done. */
 static void
 mali_thread(__unused void *parameter, __unused wait_result_t result)
@@ -4761,6 +4819,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 	/* One-time, fail-closed activation of the already validated P9 GPU gate;
 	 * worker still waits >=10s after the LAST job and frame AND display OFF. */
 	if (p12_gpu_boot_auto) p12_gpu_boot_enable();
+	p1606_gpu_dvs_start();
 	for (;;) {
 		delay(60 * 1000 * 1000);
 		printf("mali: step %u of %u; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), "

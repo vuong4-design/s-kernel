@@ -24,7 +24,7 @@ static void p1537_gpu_finish_locked(void){
 }
 static bool p1547_gpu_ready_locked(uint64_t now,bool auto_rearm){
     if(p1537_gpu_active || (!auto_rearm && (p1539_gpu_used || p1538_gpu_round>=3 || (p1537_gpu_used && p1537_gpu_result!=2))) || !p9_auto_gpu || g3d_lab_gate!=2 || !g3d_sleep || !gov_on ||
-       g3d_lab_fault || p1277_dvs_live || gov_dvs || g3d_lab_mv!=950 || !p1272_mmio_ok() ||
+       g3d_lab_fault || p1277_dvs_live || (gov_dvs && !p1606_gpu_dvs_active) || g3d_lab_mv!=950 || !p1272_mmio_ok() ||
        !__atomic_load_n(&p1272_cap_ready,__ATOMIC_ACQUIRE) ||
        hakios_display_requested_on()!=1 || !p1537_gpu_thermal() || !hakios_p123_input_quiet(now) ||
        g3d_lab_idle_ms!=10000 ||
@@ -517,7 +517,8 @@ g3d_lab_mon(__unused void *arg, __unused wait_result_t why)
 		mux = rd(cmu_g3d, MUX_G3D_USER);
 		mode = g3d_lab_gate;
 		phase = g3d_lab_phase;
-		mv = g3d_lab_mv;
+		mv = (p1606_gpu_dvs_active && g3d_awake && gov_level < GOV_LEVELS) ?
+		    (300u + (uint32_t)gov_vsel(gov_level) * 25u / 4u) : g3d_lab_mv;
 		fault = g3d_lab_fault;
 		gpu_safe = g3d_lab_gpu_safe ? 1u : 0u;
 		awake_state = g3d_awake ? 1u : 0u; /* driver hint, separate from PMU status */
@@ -1030,6 +1031,7 @@ g3d_lab_reset_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	lck_mtx_lock(&mali_job_lock);
 	/* Explicit recovery retires the Rev7 voltage pilot before wake. */
 	if(p1277_dvs_live){p1277_dvs_live=0;gov_dvs=false;p1277_dvs_failed=1;}
+	if(p1606_gpu_dvs_active){p1606_gpu_dvs_active=false;gov_dvs=false;}
 	if (!g3d_awake && !g3d_power_on()) {
 		lck_mtx_unlock(&mali_job_lock);
 		say("g3d-lab: RESET failed: power recovery incomplete, reboot/rollback needed\n");
