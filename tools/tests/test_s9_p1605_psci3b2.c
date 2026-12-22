@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include "../../socs/exynos9810/include/hakios.exynos9810_mem.h"
 #include "../../drivers/power/exynos/hakios.p1605_psci3b2.h"
 
 static uint64_t
@@ -48,16 +49,24 @@ int main(void) {
     assert(!p1605_entry_pa_valid(0x8834ca004ull, 0x8834ca004ull));
     assert(!p1605_entry_pa_valid(0x8834cb000ull, 0x8834ca000ull));
 
-    /* Option A: <4 GB trampoline PA validation */
+    /* <4 GB trampoline PA & compile-time-locked EXYNOS9810_MEM_PSCI_TRAMP validation */
     assert(p1605_tramp_pa_valid(0x80200000ull));
-    assert(p1605_tramp_pa_valid(P1605_TRAMP_FALLBACK_PA));
+    assert(p1605_tramp_pa_valid(P1605_TRAMP_RESERVED_PA));
     assert(p1605_tramp_pa_valid(0xfffff000ull));
     assert(!p1605_tramp_pa_valid(0ull));
     assert(!p1605_tramp_pa_valid(0x14060000ull)); /* MMIO below DRAM rejected */
     assert(!p1605_tramp_pa_valid(0x7ffff000ull)); /* below DRAM rejected */
     assert(!p1605_tramp_pa_valid(0x100000000ull)); /* >= 4 GB rejected */
     assert(!p1605_tramp_pa_valid(0x8834ca000ull)); /* 36-bit > 4 GB rejected */
-    assert(!p1605_tramp_pa_valid(0xd7fff004ull));  /* unaligned rejected */
+    assert(!p1605_tramp_pa_valid(0xd7ff0004ull));  /* unaligned rejected */
+    assert((uint64_t)P1605_TRAMP_RESERVED_PA == EXYNOS9810_MEM_PSCI_TRAMP_PA);
+    assert((uint64_t)P1605_TRAMP_RESERVED_END == EXYNOS9810_MEM_PSCI_TRAMP_END);
+    assert(EXYNOS9810_MEM_DPU_POOL0_PA + (12ULL << 20) <= EXYNOS9810_MEM_DPU_POOL0_END);
+    assert(p1605_tramp_reserved_valid(EXYNOS9810_MEM_PSCI_TRAMP_PA, EXYNOS9810_MEM_PSCI_TRAMP_END));
+    assert(!p1605_tramp_reserved_valid(0xd7fff000ull, 0xd8000000ull));
+    assert(!p1605_tramp_reserved_valid(0xd7ff0000ull, 0xd7ff0000ull));
+    assert(!p1605_tramp_reserved_valid(0xd7000000ull, 0xd8000000ull));
+    assert(!p1605_tramp_reserved_valid(0ull, 0ull));
 
     /* P1605-v6: 21-instruction multi-core-safe AArch64 trampoline verification */
     {
@@ -223,7 +232,7 @@ int main(void) {
         0x8834cd000ull, 0x8834cd000ull));
 
     /* Exact Exynos 9810 register constants */
-    assert(P1605_TRAMP_FALLBACK_PA == 0xd7fff000u && P1605_TRAMP_DATA_OFF == 0x80u);
+    assert(P1605_TRAMP_RESERVED_PA == 0xd7ff0000u && P1605_TRAMP_RESERVED_END == 0xd8000000u && P1605_TRAMP_DATA_OFF == 0x80u);
     assert(P1605_TRAMP_SLOT_STRIDE == 0x40u && P1605_BIG_CORES == 4u);
     assert(P1605_PMU_BASE_PA == 0x14060000u && P1605_CPU_INFORM_BIG0_OFF == 0x0870u && P1605_CPU_INFORM_BIG3_OFF == 0x087cu);
     assert(P1605_PMU_EVT_PAGE_PA == 0x14067000u && P1605_PMU_EVT_GRP2_OFF == 0x0f08u);

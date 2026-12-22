@@ -175,10 +175,16 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p1596_diag.h"
 #include "hakios.p1603_little_idle.h"
 #include "hakios.p8_soc_snapshot.h"
+#include <sys/hakios.exynos9810_mem.h>
 #include "hakios.p1605_psci3b2.h"
+_Static_assert((uint64_t)P1605_TRAMP_RESERVED_PA == EXYNOS9810_MEM_PSCI_TRAMP_PA &&
+    (uint64_t)P1605_TRAMP_RESERVED_END == EXYNOS9810_MEM_PSCI_TRAMP_END &&
+    EXYNOS9810_MEM_SIZE(PSCI_TRAMP) >= 0x1000ULL,
+    "P1605 trampoline must match socs/exynos9810/include/hakios.exynos9810_mem.h");
 extern struct hakios_p1605_3b2_state hakios_p1605_3b2;
 extern void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
-extern bool hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tramp_src_out);
+extern bool hakios_p1605_tramp_init(uint64_t target_pa, uint64_t reserved_pa, uint64_t reserved_end,
+    uint64_t *tramp_pa_out, uint32_t *tramp_src_out);
 extern void hakios_p1605_tramp_snapshot(uint32_t slot, struct hakios_p1605_tramp_data *out);
 extern void hakios_p1605_core_on(uint32_t slot);
 extern void hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm);
@@ -1157,6 +1163,58 @@ p1605_3b2_log_full_diag(bool disarm_trace)
         (unsigned long long)fv, (unsigned long long)fesr,
         (unsigned long long)felr, (unsigned long long)ffar, (unsigned long long)fsrc);
 }
+static bool ever_idle_cpu(unsigned int i);
+static bool p1605_gov_pinned_lit = false;
+static inline bool
+p1605_big_c2_busy(void)
+{
+    if (!p1603_on) return false;
+    if (__atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) == 0u) return false;
+    if (__atomic_load_n(&hakios_p1605_3b2.done, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) != 0u)
+        return false;
+    if (__atomic_load_n(&hakios_p1605_3b2.armed, __ATOMIC_ACQUIRE) != 0u)
+        return true;
+    for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
+        if (__atomic_load_n(&hakios_p1605_3b2.cores[s].in_c2, __ATOMIC_ACQUIRE) != 0u)
+            return true;
+    }
+    return false;
+}
+static bool
+p1605_3b2_pin_little(bool need_pin)
+{
+    if (!need_pin) {
+        if (p1605_gov_pinned_lit) {
+            (void)thread_bind(NULL);
+            p1605_gov_pinned_lit = false;
+        }
+        return false;
+    }
+    if (p1605_gov_pinned_lit)
+        return true;
+    const ml_topology_info_t *topology = ml_get_topology_info();
+    int lcpu = -1;
+    for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+        if (i < 32u && (hakios_cpu_exit_mask & (1u << i)) != 0u)
+            continue;
+        if (((topology->cpus[i].phys_id >> 8) & 0xffu) == clusters[0].affinity && ever_idle_cpu(i)) {
+            int cid = (int)topology->cpus[i].cpu_id;
+            if (cpu_to_processor(cid) != NULL) {
+                lcpu = cid;
+                if (cid == 0) break;
+            }
+        }
+    }
+    if (lcpu < 0 && cpu_to_processor(0) != NULL)
+        lcpu = 0;
+    if (lcpu < 0 || cpu_to_processor(lcpu) == NULL)
+        return false;
+    (void)thread_bind(cpu_to_processor(lcpu));
+    (void)thread_block(NULL);
+    p1605_gov_pinned_lit = true;
+    return true;
+}
 static void
 p1605_3b2_fast_tick(uint64_t now)
 {
@@ -1177,15 +1235,18 @@ p1605_3b2_fast_tick(uint64_t now)
                 cs->sgi_sent++;
             }
         }
+        (void)p1605_3b2_pin_little(false);
         return;
     }
     static struct hakios_p1605_wake_watch w[P1605_BIG_CORES] = {{0}};
     bool want = (hakios_p152_ready() && p1592_park.parked &&
         hakios_display_requested_on() == 1 && !hakios_cpu_exit_mask);
     bool arm_any = want;
+    bool any_in_c2 = false;
     for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
         struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[s];
         bool in_c2 = __atomic_load_n(&cs->in_c2, __ATOMIC_ACQUIRE) != 0u;
+        if (in_c2) any_in_c2 = true;
         uint32_t cur_seq = __atomic_load_n(&cs->attempts, __ATOMIC_ACQUIRE);
         uint64_t dl = __atomic_load_n(&cs->c2_deadline, __ATOMIC_ACQUIRE);
         if (in_c2 && !want)
@@ -1238,10 +1299,12 @@ p1605_3b2_fast_tick(uint64_t now)
                     hakios_p1605_3b2.cores[j].sgi_sent++;
                 }
             }
+            (void)p1605_3b2_pin_little(false);
             return;
         }
     }
-    __atomic_store_n(&hakios_p1605_3b2.armed, arm_any ? 1u : 0u, __ATOMIC_RELEASE);
+    bool pinned = p1605_3b2_pin_little(arm_any || any_in_c2);
+    __atomic_store_n(&hakios_p1605_3b2.armed, (arm_any && pinned) ? 1u : 0u, __ATOMIC_RELEASE);
 }
 static void
 p1605_3b2_tick(void)
@@ -1273,7 +1336,8 @@ p1605_3b2_tick(void)
             uint32_t tsrc = 0;
             hakios_p1605_get_vectors(&lpa, &rpa);
             bool tramp_ok = (lpa && (lpa & 0xfffu) == 0ull) ?
-                hakios_p1605_tramp_init(lpa, &tpa, &tsrc) : false;
+                hakios_p1605_tramp_init(lpa, EXYNOS9810_MEM_PSCI_TRAMP_PA,
+                    EXYNOS9810_MEM_PSCI_TRAMP_END, &tpa, &tsrc) : false;
             if (pe && bid && gicd && gicc && pmu0 && lpa && (lpa & 0xfffu) == 0ull && rpa &&
                 tramp_ok && p1605_tramp_pa_valid(tpa)) {
                 hakios_p1605_3b2.pmu_base_va = (uintptr_t)pmu0;
@@ -1305,7 +1369,8 @@ p1605_3b2_tick(void)
                 __atomic_store_n(&hakios_p1605_3b2.entry_pa, tpa, __ATOMIC_RELEASE);
                 hakios_p1605_3b2.resume_idle_pa = rpa;
                 __atomic_store_n(&hakios_p1605_3b2.mmio_ready, 1u, __ATOMIC_RELEASE);
-                __atomic_store_n(&hakios_p1605_3b2.armed, 1u, __ATOMIC_RELEASE);
+                bool pinned = p1605_3b2_pin_little(true);
+                __atomic_store_n(&hakios_p1605_3b2.armed, pinned ? 1u : 0u, __ATOMIC_RELEASE);
             } else {
                 hakios_p1605_3b2.mmio_err = 1u;
                 __atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
@@ -1499,18 +1564,18 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
     hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
     char out[1024];
-    snprintf(out,sizeof(out),"version=6 armed=%u done=%u tripped=%u trip_slot=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
+    snprintf(out,sizeof(out),"version=7 armed=%u done=%u tripped=%u trip_slot=%u pin_lit=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
         __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.tripped,__ATOMIC_ACQUIRE),
-        hakios_p1605_3b2.trip_slot, in_mask,
+        hakios_p1605_3b2.trip_slot, p1605_gov_pinned_lit ? 1u : 0u, in_mask,
         att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
         rok, iok, err, to, nat, tmr, unp, rty,
         hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
         hakios_p1605_3b2.pmu_noncpu_last,
         (unsigned long long)cms[0], (unsigned long long)cms[1],
         (unsigned long long)cms[2], (unsigned long long)cms[3],
-        hakios_p1605_3b2.tramp_src, hakios_p1605_3b2.tramp_err,
+        hakios_p1605_3b2.tramp_src, hakios_p1605_3b2.tramp_err, hakios_p1605_3b2.tramp_corrupt,
         (unsigned long long)hakios_p1605_3b2.entry_pa,
         (unsigned long long)th[0], (unsigned long long)th[1],
         (unsigned long long)th[2], (unsigned long long)th[3],
@@ -2190,12 +2255,15 @@ ocp_on_m3(struct ocp_m3 *r)
 	if (ocp_regs == 0 || cpu < 0 || cpu_to_processor(cpu) == NULL) {
 		return false;
 	}
-	(void)thread_bind(cpu_to_processor(cpu));
+	void *prev = thread_bind(cpu_to_processor(cpu));
 	(void)thread_block(NULL);
 	enabled = ml_set_interrupts_enabled(FALSE);
 	ocp_m3_regs(r);
 	(void)ml_set_interrupts_enabled(enabled);
-	(void)thread_bind(NULL);
+	(void)thread_bind(prev);
+	if (prev != NULL) {
+		(void)thread_block(NULL);
+	}
 	if (r->m3 && !ocp_regs_said) {
 		ocp_regs_said = true;
 		say("cpufreq_gov: ocp: on cpu %d (MIDR %#llx): OCPTHROTTCTL %#llx, GCUCTL %#llx, OCPINTCTL %#llx (IRP %llu)\n", cpu,
@@ -3020,7 +3088,7 @@ measure_mhz(const struct cluster *c)
 	if (cpu < 0 || cpu_to_processor(cpu) == NULL) {
 		return 0;
 	}
-	(void)thread_bind(cpu_to_processor(cpu));
+	void *prev = thread_bind(cpu_to_processor(cpu));
 	(void)thread_block(NULL);             /* over to it now */
 	enabled = ml_set_interrupts_enabled(FALSE);
 	began = mach_absolute_time();
@@ -3034,7 +3102,10 @@ measure_mhz(const struct cluster *c)
                 : "+r" (x), "+r" (loops) : : "cc");
 	took = mach_absolute_time() - began;
 	(void)ml_set_interrupts_enabled(enabled);
-	(void)thread_bind(NULL);
+	(void)thread_bind(prev);
+	if (prev != NULL) {
+		(void)thread_block(NULL);
+	}
 	absolutetime_to_nanoseconds(took, &ns);
 	return ns != 0 && x == 32ull * SPIN_LOOPS ? (uint32_t)(32ull * SPIN_LOOPS * 1000 / ns) : 0;
 }
@@ -3426,7 +3497,7 @@ ocp_poll(void)
 	struct cluster *b = &clusters[1];
 	struct ocp_m3 r = { .take_hit = true };
 
-	if (!ocp_on || !ocp_on_m3(&r)) {
+	if (!ocp_on || p1605_big_c2_busy() || !ocp_on_m3(&r)) {
 		return;
 	}
 	if (r.hit) {
@@ -3668,7 +3739,7 @@ summary(uint64_t seconds)
 
 	l->measured = measure_mhz(l);
     if(p1279_profile)hakios_p12714_measure(l->measured);
-	bool skip_big=p1274_skip_big_measure();
+	bool skip_big=p1274_skip_big_measure() || p1605_big_c2_busy();
 	b->measured = skip_big?0:measure_mhz(b);
 	p1274_measure_sample(mach_absolute_time(),skip_big);
 	p1273_measured_sample(mach_absolute_time());
@@ -4210,6 +4281,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		 * The window waited out, but woken by a boost (hakios_exynos_cpufreq_touch/frame) to raise a cluster at once. The
 		 * wait is asserted before the check, so a wakeup between the two is not lost: it ends the wait at once.
 		 */
+		(void)p1605_3b2_pin_little(p1605_big_c2_busy());
 		for (;;) {
 			now = mach_absolute_time();
 			deadline = then + window_span(now);     /* (a boost starting shortens it, under scion) */

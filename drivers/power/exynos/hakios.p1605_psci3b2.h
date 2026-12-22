@@ -50,10 +50,12 @@ enum {
     P1605_WAKE_TIMEOUT_MS = 3000u,
     P1605_STRESS_LOG_PERIOD_S = 30u,
 
-    /* <4 GB trampoline page layout & verified unused low-RAM fallback
+    /* <4 GB trampoline page layout & formally carved EXYNOS9810_MEM_PSCI_TRAMP
+     * (0xD7FF0000-0xD8000000 in socs/exynos9810/include/hakios.exynos9810_mem.h):
      * +0x00..+0x53: 21-instruction AArch64 trampoline (84 bytes)
      * +0x80..+0x17f: 4 x 64-byte per-BIG-core telemetry blocks (slot 0..3) */
-    P1605_TRAMP_FALLBACK_PA = 0xD7FFF000u,
+    P1605_TRAMP_RESERVED_PA = 0xD7FF0000u,
+    P1605_TRAMP_RESERVED_END = 0xD8000000u,
     P1605_TRAMP_DATA_OFF = 0x80u,
     P1605_TRAMP_SLOT_STRIDE = 0x40u,
     P1605_TRAMP_INSN_COUNT = 21u,
@@ -233,6 +235,7 @@ struct hakios_p1605_3b2_state {
     uint32_t mmio_err;
     uint32_t tramp_src;
     uint32_t tramp_err;
+    uint32_t tramp_corrupt;
     uint32_t meta_logged;
     uint32_t logged;
     uint32_t bid_en_before;
@@ -305,6 +308,18 @@ p1605_tramp_pa_valid(uint64_t tramp_pa)
     if (tramp_pa < 0x80000000ull || tramp_pa >= 0x100000000ull)
         return false;
     return (tramp_pa & 0xfffu) == 0ull;
+}
+
+/* Strictly validate that a low-DRAM fallback range matches the compile-time
+ * reserved EXYNOS9810_MEM_PSCI_TRAMP slot from hakios.exynos9810_mem.h. */
+static inline bool
+p1605_tramp_reserved_valid(uint64_t pa, uint64_t end)
+{
+    if (!p1605_tramp_pa_valid(pa))
+        return false;
+    if (pa != (uint64_t)P1605_TRAMP_RESERVED_PA || end != (uint64_t)P1605_TRAMP_RESERVED_END)
+        return false;
+    return end > pa && (end - pa) >= 0x1000ull;
 }
 
 /* Emit exact 21-instruction multi-core-safe AArch64 <4 GB trampoline at

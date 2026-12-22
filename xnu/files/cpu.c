@@ -118,7 +118,8 @@ extern uintptr_t resume_idle_cpu;
 extern void hakios_p1605_fault_clear(void);
 #endif
 void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
-bool hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tramp_src_out);
+bool hakios_p1605_tramp_init(uint64_t target_pa, uint64_t reserved_pa, uint64_t reserved_end,
+    uint64_t *tramp_pa_out, uint32_t *tramp_src_out);
 void hakios_p1605_tramp_snapshot(uint32_t slot, struct hakios_p1605_tramp_data *out);
 void hakios_p1605_core_on(uint32_t slot);
 void hakios_p1605_trace_c_stage(uint32_t phys_id, uint32_t stage);
@@ -130,7 +131,8 @@ hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa)
 	if (resume_pa) *resume_pa = (uint64_t)ml_static_vtop((vm_offset_t)&resume_idle_cpu);
 }
 bool
-hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tramp_src_out)
+hakios_p1605_tramp_init(uint64_t target_pa, uint64_t reserved_pa, uint64_t reserved_end,
+    uint64_t *tramp_pa_out, uint32_t *tramp_src_out)
 {
 	if (target_pa == 0ull || (target_pa & 0xfffu) != 0ull) {
 		hakios_p1605_3b2.tramp_err = 1u;
@@ -157,9 +159,15 @@ hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tr
 		}
 	}
 	if (src == 0u) {
-		va = ml_io_map_wcomb((vm_offset_t)P1605_TRAMP_FALLBACK_PA, 0x1000u);
-		if (va != 0 && p1605_tramp_pa_valid((uint64_t)P1605_TRAMP_FALLBACK_PA)) {
-			pa = (uint64_t)P1605_TRAMP_FALLBACK_PA;
+		/* Fail closed unless caller passed the compile-time-locked
+		 * EXYNOS9810_MEM_PSCI_TRAMP slot from hakios.exynos9810_mem.h. */
+		if (!p1605_tramp_reserved_valid(reserved_pa, reserved_end)) {
+			hakios_p1605_3b2.tramp_err = 5u;
+			return false;
+		}
+		va = ml_io_map_wcomb((vm_offset_t)reserved_pa, 0x1000u);
+		if (va != 0) {
+			pa = reserved_pa;
 			src = 2u;
 		}
 	}
@@ -216,6 +224,19 @@ hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tr
 	if (tramp_pa_out) *tramp_pa_out = pa;
 	if (tramp_src_out) *tramp_src_out = src;
 	return true;
+}
+static inline bool
+p1605_tramp_intact(uint32_t slot)
+{
+	uintptr_t va = hakios_p1605_3b2.tramp_va;
+	if (va == 0 || slot >= P1605_BIG_CORES)
+		return false;
+	volatile const uint32_t *code = (volatile const uint32_t *)va;
+	volatile const struct hakios_p1605_tramp_data *td =
+	    (volatile const struct hakios_p1605_tramp_data *)(va + P1605_TRAMP_DATA_OFF + slot * P1605_TRAMP_SLOT_STRIDE);
+	return code[0] == 0xd53800abu &&
+	    code[P1605_TRAMP_INSN_COUNT - 1u] == 0xd61f0200u &&
+	    td->magic == P1605_TRAMP_MAGIC;
 }
 void
 hakios_p1605_tramp_snapshot(uint32_t slot, struct hakios_p1605_tramp_data *out)
@@ -1027,6 +1048,13 @@ cpu_idle(void)
 			    cpu_interrupt_is_pending(), cs->attempts, P1605_TRIAL_LIMIT,
 			    cs->smc_err, p1605_now, cpu_data_ptr->rtcPop, p1605_min,
 			    epa, tpa, lpa, rh, rpa)) {
+				if (!p1605_tramp_intact(slot)) {
+					__atomic_fetch_add(&hakios_p1605_3b2.tramp_corrupt, 1u, __ATOMIC_RELAXED);
+					hakios_p1605_3b2.trip_slot = slot;
+					__atomic_store_n(&hakios_p1605_3b2.tripped, 1u, __ATOMIC_RELEASE);
+					__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
+					__atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
+				} else {
 				uint32_t cur_seq = __atomic_add_fetch(&cs->attempts, 1u, __ATOMIC_ACQ_REL);
 				__atomic_store_n(&cs->c2_deadline, cpu_data_ptr->rtcPop, __ATOMIC_RELEASE);
 				cs->rc_valid = 0u;
@@ -1097,6 +1125,7 @@ cpu_idle(void)
 					__atomic_store_n(&hakios_p1605_3b2.tripped, 1u, __ATOMIC_RELEASE);
 					__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 					__atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
+				}
 				}
 			}
 		}

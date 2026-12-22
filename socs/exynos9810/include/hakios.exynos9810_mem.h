@@ -14,7 +14,8 @@
  *   0xCC000000 - 0xCD042FFF   the panel's framebuffer, UEFI's (1440 x 2960 x 4)
  *   0xD0000000 - 0xD3FFFFFF   the loader's moved payload and the panic log (xnuloader/loader.c, payload_home)
  *   0xD4000000 - 0xD6FFFFFF   the DECON's scan-out buffers: fb_flip's two, fb_dpp's three (hakios.exynos_dpu.c)
- *   0xD7000000 - 0xD7FFFFFF   the display's pool for fb_zc's surfaces, its first part: one slot of 12 MB
+ *   0xD7000000 - 0xD7FEFFFF   the display's pool for fb_zc's surfaces, its first part: one slot of 12 MB
+ *   0xD7FF0000 - 0xD7FFFFFF   P1605 <4 GB PSCI C2 warm-reset trampoline page + per-core telemetry (64 KB, hakios.p1605_psci3b2.h)
  *   0xD8000000 - 0xD9FFFFFF   the front camera's ring, still and picture (hakios.exynos_camera.c); its first 16 MB also
  *                             the iris camera's raw frame and picture (hakios.exynos_iris.c: the two never run together)
  *   0xDA000000 - 0xDA3FFFFF   UFS's own-mode list, descriptors and buffers (hakios.ufshc.c, ufs=3)
@@ -53,7 +54,9 @@
 #define EXYNOS9810_MEM_DPU_SCAN_PA      0xD4000000ULL   /* the scan-out buffers */
 #define EXYNOS9810_MEM_DPU_SCAN_END     0xD7000000ULL
 #define EXYNOS9810_MEM_DPU_POOL0_PA     0xD7000000ULL   /* fb_zc's surfaces: one slot */
-#define EXYNOS9810_MEM_DPU_POOL0_END    0xD8000000ULL
+#define EXYNOS9810_MEM_DPU_POOL0_END    0xD7FF0000ULL
+#define EXYNOS9810_MEM_PSCI_TRAMP_PA    0xD7FF0000ULL   /* P1605 <4 GB PSCI C2 warm-reset trampoline (64 KB) */
+#define EXYNOS9810_MEM_PSCI_TRAMP_END   0xD8000000ULL
 #define EXYNOS9810_MEM_CAMERA_PA        0xD8000000ULL   /* the camera's frames */
 #define EXYNOS9810_MEM_CAMERA_END       0xDA000000ULL
 #define EXYNOS9810_MEM_UFS_PA           0xDA000000ULL   /* UFS's own mode */
@@ -81,7 +84,8 @@ _Static_assert(EXYNOS9810_MEM_BEFORE(MFC, FB), "exynos9810 memory: the video dec
 _Static_assert(EXYNOS9810_MEM_BEFORE(FB, PAYLOAD), "exynos9810 memory: UEFI's framebuffer runs into the payload");
 _Static_assert(EXYNOS9810_MEM_BEFORE(PAYLOAD, DPU_SCAN), "exynos9810 memory: the payload runs into the display's buffers");
 _Static_assert(EXYNOS9810_MEM_BEFORE(DPU_SCAN, DPU_POOL0), "exynos9810 memory: the display's buffers run into its pool");
-_Static_assert(EXYNOS9810_MEM_BEFORE(DPU_POOL0, CAMERA), "exynos9810 memory: the display's pool runs into the camera's");
+_Static_assert(EXYNOS9810_MEM_BEFORE(DPU_POOL0, PSCI_TRAMP), "exynos9810 memory: the display's pool runs into the PSCI trampoline");
+_Static_assert(EXYNOS9810_MEM_BEFORE(PSCI_TRAMP, CAMERA), "exynos9810 memory: the PSCI trampoline runs into the camera's");
 _Static_assert(EXYNOS9810_MEM_BEFORE(CAMERA, UFS), "exynos9810 memory: the camera's runs into UFS's");
 _Static_assert(EXYNOS9810_MEM_BEFORE(UFS, DPU_POOL1), "exynos9810 memory: UFS's runs into the display's pool");
 _Static_assert(EXYNOS9810_MEM_BEFORE(DPU_POOL1, WIFI_DMA), "exynos9810 memory: the display's pool runs into Wi-Fi's");
@@ -89,6 +93,8 @@ _Static_assert(EXYNOS9810_MEM_BEFORE(WIFI_DMA, DPU_POOL2), "exynos9810 memory: W
 _Static_assert(EXYNOS9810_MEM_DPU_SCAN_END <= EXYNOS9810_MEM_DISPLAY_LIMIT &&
     EXYNOS9810_MEM_DPU_POOL0_END <= EXYNOS9810_MEM_DISPLAY_LIMIT && EXYNOS9810_MEM_DPU_POOL1_END <= EXYNOS9810_MEM_DISPLAY_LIMIT &&
     EXYNOS9810_MEM_DPU_POOL2_END <= EXYNOS9810_MEM_DISPLAY_LIMIT, "exynos9810 memory: the display scans out from 0xE0000000 up");
+_Static_assert(EXYNOS9810_MEM_PSCI_TRAMP_END <= EXYNOS9810_MEM_DISPLAY_LIMIT &&
+    EXYNOS9810_MEM_SIZE(PSCI_TRAMP) >= 0x1000ULL, "exynos9810 memory: the PSCI trampoline must sit below 0xE0000000 and fit at least 4 KB");
 _Static_assert(EXYNOS9810_MEM_IRIS_END <= EXYNOS9810_MEM_CAMERA_END, "exynos9810 memory: the iris camera's is more than the front camera's");
 _Static_assert(EXYNOS9810_MEM_DISPLAY_LIMIT <= EXYNOS9810_MEM_GAP_END, "exynos9810 memory: the display's limit is past secure_camera");
 _Static_assert(EXYNOS9810_MEM_GAP_END <= EXYNOS9810_MEM_MODEM_PA, "exynos9810 memory: the gap runs into the modem's");
