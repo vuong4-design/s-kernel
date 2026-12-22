@@ -1109,6 +1109,7 @@ cpu_idle(void)
 				cs->rc_valid = 1u;
 				__atomic_exchange_n(&cs->in_c2, 0u, __ATOMIC_ACQ_REL);
 				if (rc == 0) {
+					cs->consec_aborts = 0u;
 					cs->resume_inline_ok++;
 					if (__atomic_load_n(&cs->sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
 						cs->wake_natural++;
@@ -1121,11 +1122,18 @@ cpu_idle(void)
 					if (P1605_TRIAL_LIMIT != 0u && cur_seq >= P1605_TRIAL_LIMIT)
 						__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 				} else {
-					cs->smc_err++;
-					hakios_p1605_3b2.trip_slot = slot;
-					__atomic_store_n(&hakios_p1605_3b2.tripped, 1u, __ATOMIC_RELEASE);
-					__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
-					__atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
+					uint32_t next_consec = cs->consec_aborts + 1u;
+					cs->consec_aborts = next_consec;
+					cs->last_abort_rc = rc;
+					if (p1605_smc_rc_action(rc, next_consec) == P1605_RC_TRANSIENT_ABORT) {
+						__atomic_fetch_add(&cs->smc_aborts, 1u, __ATOMIC_RELAXED);
+					} else {
+						cs->smc_err++;
+						hakios_p1605_3b2.trip_slot = slot;
+						__atomic_store_n(&hakios_p1605_3b2.tripped, 1u, __ATOMIC_RELEASE);
+						__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
+						__atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
+					}
 				}
 				}
 			}
@@ -1232,6 +1240,7 @@ cpu_idle_exit(boolean_t from_reset)
 				p1605_gicv2_cpu_resume(slot);
 				ClearIdlePop(TRUE);
 				uint64_t dt = mach_absolute_time() - cs->c2_enter_ticks;
+				cs->consec_aborts = 0u;
 				cs->last_rc = 0;
 				cs->rc_valid = 1u;
 				if (__atomic_load_n(&cs->timed_out, __ATOMIC_ACQUIRE) == 0u &&

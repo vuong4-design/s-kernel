@@ -49,6 +49,12 @@ enum {
     P1605_WAKE_RETRY2_MS = 1500u,
     P1605_WAKE_TIMEOUT_MS = 3000u,
     P1605_STRESS_LOG_PERIOD_S = 30u,
+    P1605_MAX_CONSEC_ABORTS = 3u,
+    P1605_ABORT_LOG_LIMIT = 8u,
+    P1605_P152_BLIND = 4u, /* matches P152_BLIND in hakios.p152_policy.h */
+    P1605_RC_OK = 0u,
+    P1605_RC_TRANSIENT_ABORT = 1u,
+    P1605_RC_FATAL = 2u,
 
     /* <4 GB trampoline page layout & formally carved EXYNOS9810_MEM_PSCI_TRAMP
      * (0xD7FF0000-0xD8000000 in socs/exynos9810/include/hakios.exynos9810_mem.h):
@@ -186,6 +192,9 @@ struct hakios_p1605_core_state {
     uint32_t smc_err;
     uint32_t rc_valid;
     int32_t last_rc;
+    uint32_t smc_aborts;
+    uint32_t consec_aborts;
+    int32_t last_abort_rc;
     uint32_t sgi_sent;
     uint32_t sup_woke_seq;
     uint32_t wake_natural;
@@ -316,6 +325,37 @@ p1606_therm_big_core_cap(unsigned therm_level, uint32_t all_big_cores)
     if (therm_level >= 2u)
         return (all_big_cores > 2u) ? 2u : all_big_cores;
     return all_big_cores;
+}
+
+/* P1605-v10: First-time init still waits for P152_NORMAL (p152_ready == true)
+ * so boot settle is untouched. Once MMIO/trampoline is initialized, keep BIG
+ * core-only C2 eligible across WARM/HOT/RISING/CRITICAL thermal states so
+ * thermally capped BIG slots (BIG2..3 at L2/L3, BIG1..3 at L4) actually enter
+ * hardware C2 while hot, failing closed only if TMU is P152_BLIND. */
+static inline bool
+p1605_p152_c2_ready(bool p152_ready, unsigned p152_state, bool mmio_ready)
+{
+    if (p152_ready)
+        return true;
+    return mmio_ready && p152_state != (unsigned)P1605_P152_BLIND;
+}
+
+/* P1605-v10: Classify inline PSCI_CPU_SUSPEND64 SMC return values.
+ * - rc == 0: benign early wakeup (inline_ok).
+ * - Standard ARM DEN0022 PSCI error codes (-1..-9): immediate fatal trip.
+ * - Non-standard vendor EL3 inline-abort (e.g. Exynos 9810 0xC0220000):
+ *   bounded transient abort (fall back to WFI for this cycle), escalating to
+ *   fatal trip once consec_aborts_after reaches P1605_MAX_CONSEC_ABORTS (3). */
+static inline uint32_t
+p1605_smc_rc_action(int32_t rc, uint32_t consec_aborts_after)
+{
+    if (rc == 0)
+        return (uint32_t)P1605_RC_OK;
+    if (rc <= -1 && rc >= -9)
+        return (uint32_t)P1605_RC_FATAL;
+    if (consec_aborts_after >= (uint32_t)P1605_MAX_CONSEC_ABORTS)
+        return (uint32_t)P1605_RC_FATAL;
+    return (uint32_t)P1605_RC_TRANSIENT_ABORT;
 }
 
 static inline uint32_t

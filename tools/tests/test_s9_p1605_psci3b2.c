@@ -282,6 +282,25 @@ int main(void) {
     assert(p1605_want_big_c2_mask(true, false, 2u, 0u, 1, false) == 0xcu);
     assert(p1605_want_big_c2_mask(true, false, 2u, 1u, 1, true) == 0x0u); /* cpu_exit_mask blocks */
 
+    /* P1605-v10: thermal C2 readiness (WARM/HOT/CRITICAL allowed post-init, BLIND blocked) */
+    assert(p1605_p152_c2_ready(true, 0u, false));   /* P152_NORMAL init allowed */
+    assert(!p1605_p152_c2_ready(false, 2u, false)); /* pre-init still waits for P152_NORMAL */
+    assert(p1605_p152_c2_ready(false, 1u, true));   /* P152_RISING post-init allowed */
+    assert(p1605_p152_c2_ready(false, 2u, true));   /* P152_WARM (>=70 C) post-init allowed */
+    assert(p1605_p152_c2_ready(false, 3u, true));   /* P152_HOT (>=80 C) post-init allowed */
+    assert(p1605_p152_c2_ready(false, 5u, true));   /* P152_CRITICAL post-init allowed */
+    assert(!p1605_p152_c2_ready(false, 4u, true));  /* P152_BLIND fails closed */
+
+    /* P1605-v10: SMC inline return classification (0xC0220000 transient vs PSCI -1..-9 fatal) */
+    assert(p1605_smc_rc_action(0, 0u) == P1605_RC_OK);
+    assert(p1605_smc_rc_action(-1, 1u) == P1605_RC_FATAL);
+    assert(p1605_smc_rc_action(-2, 1u) == P1605_RC_FATAL);
+    assert(p1605_smc_rc_action(-3, 1u) == P1605_RC_FATAL);
+    assert(p1605_smc_rc_action(-9, 1u) == P1605_RC_FATAL);
+    assert(p1605_smc_rc_action((int32_t)0xc0220000u, 1u) == P1605_RC_TRANSIENT_ABORT);
+    assert(p1605_smc_rc_action((int32_t)0xc0220000u, 2u) == P1605_RC_TRANSIENT_ABORT);
+    assert(p1605_smc_rc_action((int32_t)0xc0220000u, 3u) == P1605_RC_FATAL);
+
     printf("PASS test_s9_p1605_psci3b2\n");
     return 0;
 }

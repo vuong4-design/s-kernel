@@ -1133,10 +1133,10 @@ p1605_3b2_log_full_diag(bool disarm_trace)
         cs->cpu_inform_before, cs->cpu_inform_after,
         cs->pmu_cfg_before, cs->pmu_stat_before,
         hakios_p1605_3b2.mmio_err);
-    say("p1605-3b2: slot=%u trials=%u reset_ok=%u inline_ok=%u late_ok=%u err=%u timeout=%u want_drop=%u rc_valid=%u rc=%d pmu_cfg=0x%x pmu_last=0x%x pmu_t6=0x%x noncpu=0x%x pmu_after=0x%x aff=%lld sgi=%u avg=%lluus\n",
+    say("p1605-3b2: slot=%u trials=%u reset_ok=%u inline_ok=%u late_ok=%u abt=%u err=%u timeout=%u want_drop=%u rc_valid=%u rc=%d(0x%x) pmu_cfg=0x%x pmu_last=0x%x pmu_t6=0x%x noncpu=0x%x pmu_after=0x%x aff=%lld sgi=%u avg=%lluus\n",
         ts, cs->attempts, cs->resume_reset_ok, cs->resume_inline_ok,
-        cs->late_reset_ok, cs->smc_err, cs->timed_out,
-        cs->want_dropped_in_c2, cs->rc_valid, cs->last_rc,
+        cs->late_reset_ok, cs->smc_aborts, cs->smc_err, cs->timed_out,
+        cs->want_dropped_in_c2, cs->rc_valid, cs->last_rc, (uint32_t)cs->last_rc,
         cs->pmu_cfg_last, cs->pmu_stat_last, cs->pmu_stat_t6,
         hakios_p1605_3b2.pmu_noncpu_last, cs->pmu_stat_after,
         (long long)cs->aff_on_trip, cs->sgi_sent, (unsigned long long)avg_us);
@@ -1239,7 +1239,8 @@ p1605_3b2_fast_tick(uint64_t now)
         return;
     }
     static struct hakios_p1605_wake_watch w[P1605_BIG_CORES] = {{0}};
-    uint32_t want_mask = p1605_want_big_c2_mask(hakios_p152_ready() != 0, p1592_park.parked,
+    bool p152_c2_ok = p1605_p152_c2_ready(hakios_p152_ready() != 0, hakios_p152_state(), true);
+    uint32_t want_mask = p1605_want_big_c2_mask(p152_c2_ok, p1592_park.parked,
         big_cores, hakios_cpu_exit_mask, hakios_display_requested_on(), true);
     uint32_t arm_mask = 0u;
     bool any_in_c2 = false;
@@ -1326,7 +1327,8 @@ p1605_3b2_tick(void)
         __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE);
     if (!done) {
         bool mmio_ready = (__atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) != 0u);
-        uint32_t want_mask = p1605_want_big_c2_mask(hakios_p152_ready() != 0, p1592_park.parked,
+        bool p152_c2_ok = p1605_p152_c2_ready(hakios_p152_ready() != 0, hakios_p152_state(), mmio_ready);
+        uint32_t want_mask = p1605_want_big_c2_mask(p152_c2_ok, p1592_park.parked,
             big_cores, hakios_cpu_exit_mask, hakios_display_requested_on(), mmio_ready);
         if (want_mask != 0u && !hakios_p1605_3b2.mmio_ready && !hakios_p1605_3b2.mmio_err) {
             vm_offset_t pe = ml_io_map(P1605_PMU_EVT_PAGE_PA, 0x1000);
@@ -1415,9 +1417,24 @@ p1605_3b2_tick(void)
                 }
             }
         }
+        static uint32_t prev_aborts[P1605_BIG_CORES] = {0};
+        static uint32_t abort_logs = 0u;
         uint32_t tot_att = 0u;
-        for (uint32_t s = 0u; s < P1605_BIG_CORES; s++)
-            tot_att += __atomic_load_n(&hakios_p1605_3b2.cores[s].attempts, __ATOMIC_ACQUIRE);
+        for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
+            struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[s];
+            uint32_t cur_att = __atomic_load_n(&cs->attempts, __ATOMIC_ACQUIRE);
+            uint32_t cur_abt = __atomic_load_n(&cs->smc_aborts, __ATOMIC_ACQUIRE);
+            tot_att += cur_att;
+            if (cur_abt != prev_aborts[s]) {
+                prev_aborts[s] = cur_abt;
+                if (abort_logs < P1605_ABORT_LOG_LIMIT) {
+                    abort_logs++;
+                    int32_t arc = cs->last_abort_rc;
+                    say("p1605-3b2-abort: slot=%u aborts=%u consec=%u rc=%d(0x%x) trials=%u\n",
+                        s, cur_abt, cs->consec_aborts, arc, (uint32_t)arc, cur_att);
+                }
+            }
+        }
         static uint32_t stress_sec = 0u;
         if (tot_att > 0u) {
             if (!hakios_p1605_3b2.meta_logged) {
@@ -1445,7 +1462,7 @@ p1605_3b2_tick(void)
             }
             if (++stress_sec >= P1605_STRESS_LOG_PERIOD_S) {
                 stress_sec = 0u;
-                uint32_t rok = 0u, iok = 0u, err = 0u, to = 0u;
+                uint32_t rok = 0u, iok = 0u, abt = 0u, err = 0u, to = 0u;
                 uint32_t nat = 0u, tmr = 0u, unp = 0u, rty = 0u;
                 uint64_t thits_tot = 0ull, th[P1605_BIG_CORES] = {0}, cms[P1605_BIG_CORES] = {0};
                 uint32_t att[P1605_BIG_CORES] = {0};
@@ -1456,6 +1473,7 @@ p1605_3b2_tick(void)
                     att[s] = __atomic_load_n(&cs->attempts, __ATOMIC_ACQUIRE);
                     rok += cs->resume_reset_ok;
                     iok += cs->resume_inline_ok;
+                    abt += __atomic_load_n(&cs->smc_aborts, __ATOMIC_ACQUIRE);
                     err += cs->smc_err;
                     to += cs->timed_out;
                     nat += cs->wake_natural;
@@ -1466,9 +1484,9 @@ p1605_3b2_tick(void)
                     thits_tot += td.hits;
                     cms[s] = p1605_core_c2_ms(cs, NULL);
                 }
-                say("p1605-3b2-stress: att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u thits=%llu pmu4=%u/%u off4=%u/%u rec=%u noncpu=0x%x\n",
+                say("p1605-3b2-stress: att=%u(%u/%u/%u/%u) rok=%u iok=%u abt=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u thits=%llu pmu4=%u/%u off4=%u/%u rec=%u noncpu=0x%x\n",
                     att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
-                    rok, iok, err, to, nat, tmr, unp, rty,
+                    rok, iok, abt, err, to, nat, tmr, unp, rty,
                     (unsigned long long)thits_tot,
                     hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
                     hakios_p1605_3b2.pmu_disp_off_all4_off_samples, hakios_p1605_3b2.pmu_disp_off_all4_samples,
@@ -1545,7 +1563,7 @@ p1605_3b2_tick(void)
     }
 }
 static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
-    uint32_t in_mask = 0u, rok = 0u, iok = 0u, err = 0u, to = 0u;
+    uint32_t in_mask = 0u, rok = 0u, iok = 0u, abt = 0u, err = 0u, to = 0u;
     uint32_t nat = 0u, tmr = 0u, unp = 0u, rty = 0u;
     uint32_t att[P1605_BIG_CORES] = {0};
     uint64_t cms[P1605_BIG_CORES] = {0}, th[P1605_BIG_CORES] = {0};
@@ -1558,6 +1576,7 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
         att[s] = __atomic_load_n(&cs->attempts, __ATOMIC_ACQUIRE);
         rok += cs->resume_reset_ok;
         iok += cs->resume_inline_ok;
+        abt += __atomic_load_n(&cs->smc_aborts, __ATOMIC_ACQUIRE);
         err += cs->smc_err;
         to += cs->timed_out;
         nat += cs->wake_natural;
@@ -1572,13 +1591,13 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
     hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
     char out[1024];
-    snprintf(out,sizeof(out),"version=9 armed=0x%x done=%u tripped=%u trip_slot=%u pin_lit=%u rec=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
+    snprintf(out,sizeof(out),"version=10 armed=0x%x done=%u tripped=%u trip_slot=%u pin_lit=%u rec=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u abt=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
         __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.tripped,__ATOMIC_ACQUIRE),
         hakios_p1605_3b2.trip_slot, p1605_gov_pinned_lit ? 1u : 0u, big_cores, in_mask,
         att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
-        rok, iok, err, to, nat, tmr, unp, rty,
+        rok, iok, abt, err, to, nat, tmr, unp, rty,
         hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
         hakios_p1605_3b2.pmu_disp_off_all4_off_samples, hakios_p1605_3b2.pmu_disp_off_all4_samples,
         hakios_p1605_3b2.pmu_noncpu_last,
