@@ -30,6 +30,11 @@ class TestP1604Psci3b1Standby(unittest.TestCase):
         self.assertIn("p1604_standby_smc(P1604_STATE_CORE_STANDBY)", xcpu)
         self.assertIn("p1604_standby_smc(P1604_STATE_CLUSTER_STANDBY)", xcpu)
         self.assertIn("hakios_p1604_3b1.reset_match", xcpu)
+        self.assertIn("ID_AA64PFR0_EL1", xcpu)
+        self.assertIn("p1604_has_gic_sysreg(", xcpu)
+        # Exynos 9810 is GICv2 (GIC-400): NEVER touch GICv3 ICC_*_EL1 sysregs
+        for icc in ('"ICC_SRE_EL1"', '"ICC_PMR_EL1"', '"ICC_BPR1_EL1"', '"ICC_IGRPEN1_EL1"'):
+            self.assertNotIn(icc, xcpu)
         # Never call powerdown 0x00010000 or 0x01010000 in Phase 3B-1
         self.assertNotIn("p1604_standby_smc(0x00010000", xcpu)
         self.assertNotIn("p1604_standby_smc(0x01010000", xcpu)

@@ -1069,6 +1069,30 @@ p1604_3b1_tick(void)
         nanoseconds_to_absolutetime((uint64_t)P1604_MIN_IDLE_MS * NSEC_PER_MSEC, &t);
         __atomic_store_n(&hakios_p1604_3b1.min_ticks, t, __ATOMIC_RELEASE);
     }
+    if (__atomic_load_n(&hakios_p1604_3b1.meta_captured, __ATOMIC_ACQUIRE) != 0u &&
+        !hakios_p1604_3b1.meta_logged) {
+        hakios_p1604_3b1.meta_logged = 1u;
+        say("p1604-3b1-meta: big3_cpu=%u phys=0x%x gic_sysreg=%u pfr0=0x%llx reset_handler=0x%llx resume_idle_pa=0x%llx low_reset_pa=0x%llx reset_match=%u sctlr=0x%llx tcr=0x%llx cntv_ctl=0x%llx\n",
+            hakios_p1604_3b1.big3_cpu, hakios_p1604_3b1.big3_phys,
+            hakios_p1604_3b1.gic_sysreg,
+            (unsigned long long)hakios_p1604_3b1.id_aa64pfr0,
+            (unsigned long long)hakios_p1604_3b1.reset_handler,
+            (unsigned long long)hakios_p1604_3b1.resume_idle_pa,
+            (unsigned long long)hakios_p1604_3b1.low_reset_pa,
+            hakios_p1604_3b1.reset_match,
+            (unsigned long long)hakios_p1604_3b1.sctlr,
+            (unsigned long long)hakios_p1604_3b1.tcr,
+            (unsigned long long)hakios_p1604_3b1.cntv_ctl);
+    }
+    if (hakios_p1604_3b1.core_attempts >= 1u && !hakios_p1604_3b1.first_logged) {
+        hakios_p1604_3b1.first_logged = 1u;
+        uint64_t f_ns = 0;
+        if (hakios_p1604_3b1.core_ok > 0u)
+            absolutetime_to_nanoseconds(hakios_p1604_3b1.core_ticks_min, &f_ns);
+        say("p1604-3b1-first: core_standby(0x0)=%u/%u rc=%d us=%llu powerdown_called=0\n",
+            hakios_p1604_3b1.core_ok, hakios_p1604_3b1.core_attempts,
+            hakios_p1604_3b1.core_last_rc, (unsigned long long)(f_ns / 1000ull));
+    }
     uint32_t done = __atomic_load_n(&hakios_p1604_3b1.done, __ATOMIC_ACQUIRE);
     if (!done) {
         uint32_t want = (hakios_p152_ready() && p1592_park.parked &&
@@ -1086,19 +1110,6 @@ p1604_3b1_tick(void)
             absolutetime_to_nanoseconds(hakios_p1604_3b1.core_ticks_max, &cmax_ns);
         }
         absolutetime_to_nanoseconds(hakios_p1604_3b1.clus_ticks, &clus_ns);
-        say("p1604-3b1-meta: big3_cpu=%u phys=0x%x reset_handler=0x%llx resume_idle_pa=0x%llx low_reset_pa=0x%llx reset_match=%u sctlr=0x%llx tcr=0x%llx icc_sre=0x%llx icc_pmr=0x%llx icc_bpr1=0x%llx icc_igrpen1=0x%llx cntv_ctl=0x%llx\n",
-            hakios_p1604_3b1.big3_cpu, hakios_p1604_3b1.big3_phys,
-            (unsigned long long)hakios_p1604_3b1.reset_handler,
-            (unsigned long long)hakios_p1604_3b1.resume_idle_pa,
-            (unsigned long long)hakios_p1604_3b1.low_reset_pa,
-            hakios_p1604_3b1.reset_match,
-            (unsigned long long)hakios_p1604_3b1.sctlr,
-            (unsigned long long)hakios_p1604_3b1.tcr,
-            (unsigned long long)hakios_p1604_3b1.icc_sre,
-            (unsigned long long)hakios_p1604_3b1.icc_pmr,
-            (unsigned long long)hakios_p1604_3b1.icc_bpr1,
-            (unsigned long long)hakios_p1604_3b1.icc_igrpen1,
-            (unsigned long long)hakios_p1604_3b1.cntv_ctl);
         say("p1604-3b1: core_standby(0x0)=%u/%u(rc=%d,min=%lluus,avg=%lluus,max=%lluus) clus_standby(0x01000000)=%u/%u(rc=%d,us=%llu) powerdown_called=0\n",
             hakios_p1604_3b1.core_ok, hakios_p1604_3b1.core_attempts, hakios_p1604_3b1.core_last_rc,
             (unsigned long long)(cmin_ns / 1000ull), (unsigned long long)(cavg_ns / 1000ull),
@@ -1112,11 +1123,12 @@ static int p1604_psci3b1_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     if (hakios_p1604_3b1.core_ok > 0u)
         absolutetime_to_nanoseconds(hakios_p1604_3b1.core_ticks_sum / hakios_p1604_3b1.core_ok, &cavg_ns);
     absolutetime_to_nanoseconds(hakios_p1604_3b1.clus_ticks, &clus_ns);
-    char out[320];
-    snprintf(out,sizeof(out),"version=1 armed=%u done=%u big3_cpu=%u phys=0x%x reset_match=%u core_ok=%u/%u core_rc=%d core_avg_us=%llu clus_ok=%u/%u clus_rc=%d clus_us=%llu powerdown_called=0",
+    char out[352];
+    snprintf(out,sizeof(out),"version=2 armed=%u done=%u big3_cpu=%u phys=0x%x gic_sysreg=%u reset_match=%u core_ok=%u/%u core_rc=%d core_avg_us=%llu clus_ok=%u/%u clus_rc=%d clus_us=%llu powerdown_called=0",
         __atomic_load_n(&hakios_p1604_3b1.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1604_3b1.done,__ATOMIC_ACQUIRE),
-        hakios_p1604_3b1.big3_cpu, hakios_p1604_3b1.big3_phys, hakios_p1604_3b1.reset_match,
+        hakios_p1604_3b1.big3_cpu, hakios_p1604_3b1.big3_phys, hakios_p1604_3b1.gic_sysreg,
+        hakios_p1604_3b1.reset_match,
         hakios_p1604_3b1.core_ok, hakios_p1604_3b1.core_attempts, hakios_p1604_3b1.core_last_rc,
         (unsigned long long)(cavg_ns / 1000ull),
         hakios_p1604_3b1.clus_ok, hakios_p1604_3b1.clus_attempts, hakios_p1604_3b1.clus_last_rc,

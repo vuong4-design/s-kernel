@@ -733,20 +733,19 @@ cpu_idle(void)
 				if (!hakios_p1604_3b1.meta_captured) {
 					uint64_t rpa = (uint64_t)ml_static_vtop((vm_offset_t)&resume_idle_cpu);
 					uint64_t lpa = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+					uint64_t pfr0 = __builtin_arm_rsr64("ID_AA64PFR0_EL1");
 					hakios_p1604_3b1.big3_cpu = p12_id;
 					hakios_p1604_3b1.big3_phys = cpu_data_ptr->cpu_phys_id;
 					hakios_p1604_3b1.reset_handler = (uint64_t)cpu_data_ptr->cpu_reset_handler;
 					hakios_p1604_3b1.resume_idle_pa = rpa;
 					hakios_p1604_3b1.low_reset_pa = lpa;
 					hakios_p1604_3b1.reset_match = (hakios_p1604_3b1.reset_handler == rpa) ? 1u : 0u;
+					hakios_p1604_3b1.id_aa64pfr0 = pfr0;
+					hakios_p1604_3b1.gic_sysreg = p1604_has_gic_sysreg(pfr0) ? 1u : 0u;
 					hakios_p1604_3b1.sctlr = __builtin_arm_rsr64("SCTLR_EL1");
 					hakios_p1604_3b1.tcr = __builtin_arm_rsr64("TCR_EL1");
-					hakios_p1604_3b1.icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
-					hakios_p1604_3b1.icc_pmr = __builtin_arm_rsr64("ICC_PMR_EL1");
-					hakios_p1604_3b1.icc_bpr1 = __builtin_arm_rsr64("ICC_BPR1_EL1");
-					hakios_p1604_3b1.icc_igrpen1 = __builtin_arm_rsr64("ICC_IGRPEN1_EL1");
 					hakios_p1604_3b1.cntv_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
-					hakios_p1604_3b1.meta_captured = 1u;
+					__atomic_store_n(&hakios_p1604_3b1.meta_captured, 1u, __ATOMIC_RELEASE);
 				}
 				if (hakios_p1604_3b1.core_attempts < P1604_PROBE_A_LIMIT && hakios_p1604_3b1.core_err == 0u) {
 					uint64_t t0 = mach_absolute_time();
