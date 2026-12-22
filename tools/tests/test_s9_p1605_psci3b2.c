@@ -117,41 +117,88 @@ int main(void) {
         assert(!arm && wt == 6u && (a6 & (P1605_SUP_SAMPLE | P1605_SUP_TIMEOUT)) == (P1605_SUP_SAMPLE | P1605_SUP_TIMEOUT));
     }
 
-    /* Admission strictly requires BIG3 (0x103), <4 GB tramp_entry_pa, target == low_reset_pa, bounded 3 trials */
-    assert(p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u,
+    /* P1605-v5: fast_wake_step natural sleep, broadcast timer, unpark, ABA safety & 3s circuit breaker */
+    {
+        struct hakios_p1605_wake_watch w = {0};
+        bool arm = false;
+        /* Peaceful deep sleep while want==true and now < deadline (or EndOfAllTime): NO forced SGI */
+        assert(p1605_fast_wake_step(true, true, false, true, 1u, 1000ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
+        assert(p1605_fast_wake_step(true, true, false, true, 1u, 1000ull, 2000ull,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
+
+        /* Broadcast timer fires when now >= rtcPop deadline while want==true */
+        assert(p1605_fast_wake_step(true, true, false, true, 1u, 2000ull, 2000ull,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_TIMER_SGI && arm && w.active && w.seq == 1u);
+        /* Before 500ms retry: NOOP */
+        assert(p1605_fast_wake_step(true, true, false, true, 1u, 2400ull, 2000ull,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && w.retries == 0u);
+        /* ABA safety: BIG3 finished seq=1 and entered seq=2 -> watch resets cleanly, no false retry/timeout! */
+        assert(p1605_fast_wake_step(true, true, false, true, 2u, 6000ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
+
+        /* Unpark wakeup when want drops to false while in_c2==true -> UNPARK_SGI, arm=false, retries, then 3s TRIP */
+        assert(p1605_fast_wake_step(false, true, false, true, 2u, 10000ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_UNPARK_SGI && !arm && w.active && w.seq == 2u);
+        assert(p1605_fast_wake_step(false, true, false, true, 2u, 10500ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_RETRY_SGI && !arm && w.retries == 1u);
+        assert(p1605_fast_wake_step(false, true, false, true, 2u, 11500ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_RETRY_SGI && !arm && w.retries == 2u);
+        assert(p1605_fast_wake_step(false, true, false, true, 2u, 12999ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && !arm);
+        assert(p1605_fast_wake_step(false, true, false, true, 2u, 13000ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_TRIP_TIMEOUT && !arm);
+
+        /* Tripped state permanently forces arm=false and NOOP */
+        assert(p1605_fast_wake_step(true, true, true, true, 2u, 20000ull, 1000ull,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && !arm && !w.active);
+
+        /* Exiting C2 clears watch cleanly */
+        assert(p1605_fast_wake_step(true, true, false, false, 3u, 21000ull, ~0ULL,
+            500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
+    }
+
+    /* Admission strictly requires BIG3 (0x103), <4 GB tramp_entry_pa, target == low_reset_pa */
+    assert(P1605_TRIAL_LIMIT == 0u);
+    /* Continuous mode (trial_limit == 0): admits cycle 0, 3, and 1000 */
+    assert(p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
+        1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
+        0x8834cd000ull, 0x8834cd000ull));
+    assert(p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 1000u, 0u, 0u,
+        1000ull, ~0ULL, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
+        0x8834cd000ull, 0x8834cd000ull));
+    /* Bounded mode (trial_limit == 3): rejects at 3 */
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 3u, 3u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
     /* Reject >4 GB entry_pa directly */
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u,
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
     /* Reject target mismatch */
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u,
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834cb000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Disarm / done / !mmio_ready / irq_pending / trial limit / smc_err / non-BIG3 */
-    assert(!p1605_big3_c2_admit(false, 6u, 0x103u, false, true, false, 0u, 0u,
+    /* Disarm / done_or_tripped / !mmio_ready / irq_pending / smc_err / non-BIG3 */
+    assert(!p1605_big3_c2_admit(false, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, true, true, false, 0u, 0u,
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, true, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, false, false, 0u, 0u,
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, false, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, true, 0u, 0u,
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, true, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 3u, 0u,
+    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 1u, 0u, 1u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 1u, 1u,
+    assert(!p1605_big3_c2_admit(true, 0u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 0u, 0x103u, false, true, false, 0u, 0u,
-        1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
-        0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 3u, 0x100u, false, true, false, 0u, 0u,
+    assert(!p1605_big3_c2_admit(true, 3u, 0x100u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
 

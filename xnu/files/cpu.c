@@ -331,17 +331,26 @@ p1605_gicv2_cpu_resume(void)
 	uintptr_t gicd = hakios_p1605_3b2.gicd_va;
 	uintptr_t gicc = hakios_p1605_3b2.gicc_va;
 	if (gicd == 0 || gicc == 0) return;
-	*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_SGI_SIGNAL) = P1605_GIC_PRIORITY_DEF;
-	*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_SGI_STOP) = P1605_GIC_PRIORITY_DEF;
-	*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_INTID_VTIMER) = P1605_GIC_PRIORITY_DEF;
-	*(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF) =
+	if (hakios_p1605_3b2.big3_gic_saved) {
+		for (uint32_t i = 0; i < 8u; i++)
+			*(volatile uint32_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + i * 4u) = hakios_p1605_3b2.big3_gic_iprio[i];
+	} else {
+		*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_SGI_SIGNAL) = P1605_GIC_PRIORITY_DEF;
+		*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_SGI_STOP) = P1605_GIC_PRIORITY_DEF;
+		*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_INTID_VTIMER) = P1605_GIC_PRIORITY_DEF;
+	}
+	uint32_t isen = (hakios_p1605_3b2.big3_gic_saved ? hakios_p1605_3b2.big3_gic_isen0 : 0u) |
 	    (1u << P1605_GIC_SGI_SIGNAL) | (1u << P1605_GIC_SGI_STOP) | (1u << P1605_GIC_INTID_VTIMER);
+	*(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF) = isen;
 	uint32_t dctlr = *(volatile uint32_t *)(gicd + P1605_GICD_CTLR_OFF);
 	if (!(dctlr & 1u))
 		*(volatile uint32_t *)(gicd + P1605_GICD_CTLR_OFF) = dctlr | 1u;
 	*(volatile uint32_t *)(gicc + P1605_GICC_APR0_OFF) = 0u;
-	*(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF) = 0xffu;
-	*(volatile uint32_t *)(gicc + P1605_GICC_BPR_OFF) = 0u;
+	*(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF) =
+	    (hakios_p1605_3b2.big3_gic_saved && hakios_p1605_3b2.big3_gicc_pmr != 0u)
+	    ? hakios_p1605_3b2.big3_gicc_pmr : 0xf0u;
+	*(volatile uint32_t *)(gicc + P1605_GICC_BPR_OFF) =
+	    hakios_p1605_3b2.big3_gic_saved ? hakios_p1605_3b2.big3_gicc_bpr : 0u;
 	uint32_t cctlr = *(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF);
 	*(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF) = (cctlr & ((1u << 5) | (1u << 6))) | 1u;
 	__builtin_arm_dsb(DSB_SY);
@@ -959,6 +968,7 @@ cpu_idle(void)
 #if defined(GENERIC_PSCI_SMP)
 		if (__improbable(__atomic_load_n(&hakios_p1605_3b2.armed, __ATOMIC_ACQUIRE) != 0u &&
 		    __atomic_load_n(&hakios_p1605_3b2.done, __ATOMIC_ACQUIRE) == 0u &&
+		    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u &&
 		    cpu_data_ptr->cpu_phys_id == P1605_TARGET_BIG3_PHYS)) {
 			uint64_t p1605_now = mach_absolute_time();
 			uint64_t p1605_min = __atomic_load_n(&hakios_p1605_3b2.min_ticks, __ATOMIC_ACQUIRE);
@@ -974,27 +984,33 @@ cpu_idle(void)
 			hakios_p1605_3b2.reset_match = (rh == rpa) ? 1u : 0u;
 			if (p1605_big3_c2_admit(true, p12_id, cpu_data_ptr->cpu_phys_id,
 			    false, __atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) != 0u,
-			    cpu_interrupt_is_pending(), hakios_p1605_3b2.attempts, hakios_p1605_3b2.smc_err,
-			    p1605_now, cpu_data_ptr->rtcPop, p1605_min, epa, tpa, lpa, rh, rpa)) {
-				hakios_p1605_3b2.attempts++;
+			    cpu_interrupt_is_pending(), hakios_p1605_3b2.attempts, P1605_TRIAL_LIMIT,
+			    hakios_p1605_3b2.smc_err, p1605_now, cpu_data_ptr->rtcPop, p1605_min,
+			    epa, tpa, lpa, rh, rpa)) {
+				uint32_t cur_seq = __atomic_add_fetch(&hakios_p1605_3b2.attempts, 1u, __ATOMIC_ACQ_REL);
+				__atomic_store_n(&hakios_p1605_3b2.c2_deadline, cpu_data_ptr->rtcPop, __ATOMIC_RELEASE);
 				hakios_p1605_3b2.rc_valid = 0u;
 				hakios_p1605_3b2.c2_enter_ticks = mach_absolute_time();
-				{
+				if (cur_seq == 1u) {
 					uintptr_t gicd = hakios_p1605_3b2.gicd_va;
 					uintptr_t gicc = hakios_p1605_3b2.gicc_va;
 					if (gicd != 0 && gicc != 0) {
 						hakios_p1605_3b2.big3_gic_target = (uint32_t)(*(volatile uint8_t *)(gicd + P1605_GICD_ITARGETSR0_OFF));
 						hakios_p1605_3b2.big3_gic_isen0 = *(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF);
 						hakios_p1605_3b2.big3_gic_spendsgi0 = *(volatile uint32_t *)(gicd + P1605_GICD_SPENDSGIR0_OFF);
+						for (uint32_t gi = 0; gi < 8u; gi++)
+							hakios_p1605_3b2.big3_gic_iprio[gi] = *(volatile uint32_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + gi * 4u);
 						hakios_p1605_3b2.big3_gicc_ctlr = *(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF);
 						hakios_p1605_3b2.big3_gicc_pmr = *(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF);
+						hakios_p1605_3b2.big3_gicc_bpr = *(volatile uint32_t *)(gicc + P1605_GICC_BPR_OFF);
+						hakios_p1605_3b2.big3_gic_saved = 1u;
 					}
 				}
 				hakios_p1605_fault_clear();
 				hakios_p1605_resume_trace = (struct hakios_p1605_resume_trace){ .armed = 1u };
 				FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
 				if (hakios_p1605_3b2.tramp_va != 0) {
-					if (hakios_p1605_3b2.attempts == 1u) {
+					if (cur_seq == 1u) {
 						volatile struct hakios_p1605_tramp_data *td =
 						    (volatile struct hakios_p1605_tramp_data *)(hakios_p1605_3b2.tramp_va + P1605_TRAMP_DATA_OFF);
 						td->hits = 0ull;
@@ -1023,17 +1039,21 @@ cpu_idle(void)
 				__atomic_exchange_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_ACQ_REL);
 				if (rc == 0) {
 					hakios_p1605_3b2.resume_inline_ok++;
+					if (__atomic_load_n(&hakios_p1605_3b2.sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
+						hakios_p1605_3b2.wake_natural++;
 					hakios_p1605_3b2.c2_dur_sum += dt;
 					if ((hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok) == 1u || dt < hakios_p1605_3b2.c2_dur_min)
 						hakios_p1605_3b2.c2_dur_min = dt;
 					if (dt > hakios_p1605_3b2.c2_dur_max)
 						hakios_p1605_3b2.c2_dur_max = dt;
 					p1605_slept = true;
-					if (hakios_p1605_3b2.attempts >= P1605_TRIAL_LIMIT)
+					if (P1605_TRIAL_LIMIT != 0u && cur_seq >= P1605_TRIAL_LIMIT)
 						__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 				} else {
 					hakios_p1605_3b2.smc_err++;
+					__atomic_store_n(&hakios_p1605_3b2.tripped, 1u, __ATOMIC_RELEASE);
 					__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
+					__atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
 				}
 			}
 		}
@@ -1130,6 +1150,7 @@ cpu_idle_exit(boolean_t from_reset)
 		bool p1605_resumed = false;
 		if (cpu_data_ptr->cpu_phys_id == P1605_TARGET_BIG3_PHYS &&
 		    __atomic_exchange_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_ACQ_REL) != 0u) {
+			uint32_t cur_seq = __atomic_load_n(&hakios_p1605_3b2.attempts, __ATOMIC_ACQUIRE);
 			p1605_resumed = true;
 			hakios_p1605_core13_on();
 			p1605_gicv2_cpu_resume();
@@ -1137,8 +1158,11 @@ cpu_idle_exit(boolean_t from_reset)
 			uint64_t dt = mach_absolute_time() - hakios_p1605_3b2.c2_enter_ticks;
 			hakios_p1605_3b2.last_rc = 0;
 			hakios_p1605_3b2.rc_valid = 1u;
-			if (__atomic_load_n(&hakios_p1605_3b2.timed_out, __ATOMIC_ACQUIRE) == 0u) {
+			if (__atomic_load_n(&hakios_p1605_3b2.timed_out, __ATOMIC_ACQUIRE) == 0u &&
+			    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u) {
 				hakios_p1605_3b2.resume_reset_ok++;
+				if (__atomic_load_n(&hakios_p1605_3b2.sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
+					hakios_p1605_3b2.wake_natural++;
 				hakios_p1605_3b2.c2_dur_sum += dt;
 				uint32_t ok_n = hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok;
 				if (ok_n == 1u || dt < hakios_p1605_3b2.c2_dur_min)
@@ -1148,7 +1172,7 @@ cpu_idle_exit(boolean_t from_reset)
 			} else {
 				hakios_p1605_3b2.late_reset_ok++;
 			}
-			if (hakios_p1605_3b2.attempts >= P1605_TRIAL_LIMIT)
+			if (P1605_TRIAL_LIMIT != 0u && cur_seq >= P1605_TRIAL_LIMIT)
 				__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 		}
 #endif

@@ -4,35 +4,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* P1605 Phase 3B-2 (Option A / v4): Strictly bounded C2 core powerdown
- * (0x00010000) + verified Samsung CPU_INFORM_C2 (1) + <4 GB 32-bit PA
- * trampoline page for PSCI_CPU_SUSPEND64 entry_pa on single BIG3 core (0x103).
+/* P1605 Phase 3B-2 (Step 1 / v5): Continuous BIG3-only C2 core powerdown
+ * stress test with automatic circuit breaker and real IRQ/timer/unpark wakeup.
  *
- * Verified silicon facts from CI #46 (putty-Ci46.log & putty_Ci46-addon.log):
- * - Writing CPU_INFORM_C2 (1) to 0x1406087c causes APM to clear
- *   CLUSTER1_CPU3_CONFIGURATION (0xf -> 0x0), arm GRP1_INTR_BID_ENABLE bit 3,
- *   and physically power BIG3 OFF (CLUSTER1_CPU3_STATUS = 0x880000).
- * - GICv2 SGI to MPIDR 0x103 (drv_target=0x80 == big3_target=0x80) flips
- *   GRP1_INTR_BID_UPEND bit 3 (0xf7 -> 0xff), and APM physically powers BIG3
- *   back ON (pmu_cfg 0x0 -> 0xf, pmu_t3 = 0x100f0f).
- * - However, passing 36-bit LowResetVectorBase_pa (0x8834ca000 > 4 GB) raw to
- *   PSCI_CPU_SUSPEND64 yielded hits=0 at 0x8834ca000. Carbon-Hypervisor
- *   (psci/psci.c) wraps PSCI_CPU_ON_64 in a <4 GB trampoline (MOVZ/MOVK x16;
- *   BR x16) but forwards PSCI_CPU_SUSPEND_64 raw.
- * - Option A tests a single variable: allocate/map one verified 4 KB page at
- *   tramp_pa < 0x100000000, emit an AArch64 trampoline that records
- *   hits/CurrentEL/MPIDR/SCTLR/x0 into page+0x80 before jumping to
- *   LowResetVectorBase_pa (0x8834ca000), and pass tramp_pa as entry_pa.
+ * Verified silicon facts from CI #46 & CI #47 (putty_Ci47.log):
+ * - CPU_INFORM_C2 (1) at 0x1406087c + core13_off/on physically powers BIG3 OFF
+ *   (CLUSTER1_CPU3_STATUS = 0x880000) and back ON (0x100f0f).
+ * - <4 GB trampoline page (0xd7fff000, src=2) + movz x0, #0 (sanitizing
+ *   Samsung EL3's non-zero x0=0xbffff024 at EL1) passed 3/3 warm-reset resumes
+ *   (mask=0xfe, last=7, fault=0, BIG3 back on cpus 0x78 in 4/4 render windows).
  *
- * Hard safety invariants:
- * - Target strictly BIG3 (phys_id == 0x103, logical cpu_id != 0): never core 0,
- *   never LITTLE A55 (0x000..0x003), never BIG0..2.
- * - Whitelist ONLY core C2 powerdown (0x00010000u). Never cluster/system
- *   powerdown, never CPU_OFF (sleep_cores=1 stays permanently blocked).
- * - Require page-aligned tramp_pa in [0x80000000, 0x100000000), readback-
- *   verified trampoline instructions + magic, tramp_target_pa == low_reset_pa,
- *   and mmio_ready == 1.
- * - Bounded to 3 trials total, supervised by LITTLE governor with 6-tick timeout. */
+ * P1605-v5 (Step 1) changes:
+ * - Remove the 3-trial cap on BIG3 (P1605_TRIAL_LIMIT = 0 -> continuous mode)
+ *   while keeping all hard safety invariants (BIG3 0x103 only, C2 0x00010000
+ *   only, never LITTLE, never cpu 0, never cluster powerdown, never CPU_OFF).
+ * - Replace 1-second forced SGI nudging with natural sleep + fast 20-40 ms
+ *   software broadcast-timer (for BIG3's local rtcPop when VTIMER is powered
+ *   off) + unpark wakeup + 3 s wake-watchdog circuit breaker (tripped=1,
+ *   done=1 permanently on any smc_err != 0 or 3 s wakeup timeout).
+ * - Save and bit-exact restore BIG3 banked GIC-400 state (IPRIORITYR0..7,
+ *   ISENABLER0, GICC_PMR, GICC_BPR) on every warm-reset resume. */
 #define P1605_TRAMP_MAGIC 0x503136303554524DULL /* "P1605TRM" */
 
 enum {
@@ -40,12 +31,16 @@ enum {
     P1605_PSCI_CPU_SUSPEND64 = 0xc4000001u,
     P1605_PSCI_AFFINITY_INFO64 = 0xc4000004u,
     P1605_STATE_CORE_C2 = 0x00010000u,
-    P1605_TRIAL_LIMIT = 3u,
+    P1605_TRIAL_LIMIT = 0u, /* 0 = continuous BIG3 stress mode with circuit breaker */
     P1605_MIN_IDLE_MS = 5u,
     P1605_BIG3_BIT = (1u << 3),
     P1605_CPU_INFORM_C2 = 1u,
     P1605_LATE_LOG_LIMIT = 5u,
     P1605_LATE_POLL_DIV = 5u,
+    P1605_WAKE_RETRY1_MS = 500u,
+    P1605_WAKE_RETRY2_MS = 1500u,
+    P1605_WAKE_TIMEOUT_MS = 3000u,
+    P1605_STRESS_LOG_PERIOD_S = 30u,
 
     /* <4 GB trampoline page layout & verified unused low-RAM fallback
      * (top 4 KB of unused 4 MB tail above DPU_POOL0's 12 MB slot, < 0xE0000000) */
@@ -83,12 +78,19 @@ enum {
     P1605_GIC_INTID_VTIMER = 27u,
     P1605_GIC_PRIORITY_DEF = 0xa0u,
 
-    /* Supervisor action bitmask returned by p1605_supervisor_step() */
+    /* Legacy 1 s supervisor action bitmask (kept for unit-test compatibility) */
     P1605_SUP_NOOP = 0u,
     P1605_SUP_SAMPLE = (1u << 0),
     P1605_SUP_SEND_SGI = (1u << 1),
     P1605_SUP_TIMEOUT = (1u << 2),
     P1605_SUP_DISARM_IDLE_LIMIT = (1u << 3),
+
+    /* Fast-loop broadcast-timer / unpark / wake-watchdog action bitmask */
+    P1605_WAKE_NOOP = 0u,
+    P1605_WAKE_UNPARK_SGI = (1u << 0),
+    P1605_WAKE_TIMER_SGI = (1u << 1),
+    P1605_WAKE_RETRY_SGI = (1u << 2),
+    P1605_WAKE_TRIP_TIMEOUT = (1u << 3),
 
     /* Warm-reset resume diagnostic stages (read/mark only) */
     P1605_STAGE_RESET_VEC = 1u,
@@ -147,15 +149,25 @@ _Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, handler_pa) 
 _Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, sctlr_post) == 40u, "sctlr_post offset");
 _Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, sp_el1_entry) == 48u, "sp_el1_entry offset");
 
+/* Pure wake-watchdog state (ABA-safe via monotonic c2 sequence number). */
+struct hakios_p1605_wake_watch {
+    uint32_t active;
+    uint32_t seq;
+    uint32_t retries;
+    uint64_t req_ticks;
+};
+
 struct hakios_p1605_3b2_state {
     uint32_t armed;
     uint32_t done;
+    uint32_t tripped;
     uint32_t in_c2;
     uint32_t wake_bridge_active;
     uint32_t mmio_ready;
     uint32_t mmio_err;
     uint32_t tramp_src;
     uint32_t tramp_err;
+    uint32_t meta_logged;
     uint32_t logged;
     uint32_t timed_out;
     uint32_t big3_cpu;
@@ -169,6 +181,13 @@ struct hakios_p1605_3b2_state {
     uint32_t rc_valid;
     int32_t last_rc;
     uint32_t sgi_sent;
+    uint32_t sup_woke_seq;
+    uint32_t wake_natural;
+    uint32_t wake_timer_sgi;
+    uint32_t wake_unpark_sgi;
+    uint32_t wake_retry_sgi;
+    uint32_t pmu_samples;
+    uint32_t pmu_off_samples;
     uint32_t wait_ticks;
     uint32_t c2_sampled;
     uint32_t want_dropped_in_c2;
@@ -202,14 +221,21 @@ struct hakios_p1605_3b2_state {
     uint32_t bid_g2up_t3;
     uint32_t bid_g2up_t6;
     uint32_t pmu_evt_t1;
+    uint32_t big3_gic_saved;
     uint32_t big3_gic_target;
     uint32_t big3_gic_isen0;
     uint32_t big3_gic_spendsgi0;
     uint32_t big3_gicc_ctlr;
     uint32_t big3_gicc_pmr;
+    uint32_t big3_gicc_bpr;
+    uint32_t big3_gic_iprio[8];
     uint32_t gic_drv_target;
     int64_t aff_in_c2;
     uint64_t min_ticks;
+    uint64_t wake_retry1_ticks;
+    uint64_t wake_retry2_ticks;
+    uint64_t wake_timeout_ticks;
+    uint64_t c2_deadline;
     uint64_t entry_pa;        /* <4 GB trampoline PA passed to PSCI_CPU_SUSPEND64 */
     uint64_t tramp_target_pa; /* 64-bit LowResetVectorBase PA branched to by trampoline */
     uint64_t resume_idle_pa;
@@ -323,9 +349,74 @@ p1605_late_trace_changed(uint32_t prev_mask, uint32_t cur_mask,
         prev_inline_ok != cur_inline_ok || prev_rc_valid != cur_rc_valid;
 }
 
-/* Pure supervisor step function shared by kernel and offline unit tests.
- * Invariant: once in_c2 == true, supervision MUST continue (sampling, SGI
- * nudging, and 6-tick timeout enforcement) even if `want` becomes false. */
+/* Pure fast-loop broadcast-timer + unpark wakeup + 3 s wake-watchdog step
+ * for P1605-v5 continuous BIG3 stress mode.
+ * - While want == true and now < deadline (or deadline == ~0ULL): sends NO SGI
+ *   so BIG3 stays genuinely powered OFF until a real XNU SGI/IPI, local rtcPop
+ *   expiry, or touch/unpark arrives.
+ * - ABA-safe via monotonic `cur_seq`: a new sleep resets any prior watch cleanly.
+ * - If BIG3 stays in_c2 with the same `cur_seq` after a wakeup SGI, retries at
+ *   500 ms and 1500 ms, then trips the permanent circuit breaker at 3000 ms. */
+static inline uint32_t
+p1605_fast_wake_step(bool want, bool mmio_ready, bool tripped,
+    bool in_c2, uint32_t cur_seq, uint64_t now, uint64_t deadline,
+    uint64_t retry1_ticks, uint64_t retry2_ticks, uint64_t timeout_ticks,
+    struct hakios_p1605_wake_watch *w, bool *arm_out)
+{
+    if (arm_out)
+        *arm_out = (want && mmio_ready && !tripped);
+
+    if (!mmio_ready || tripped || w == NULL) {
+        if (w != NULL) {
+            w->active = 0u;
+            w->seq = 0u;
+            w->retries = 0u;
+            w->req_ticks = 0ull;
+        }
+        return P1605_WAKE_NOOP;
+    }
+
+    if (!in_c2) {
+        w->active = 0u;
+        w->seq = 0u;
+        w->retries = 0u;
+        w->req_ticks = 0ull;
+        return P1605_WAKE_NOOP;
+    }
+
+    if (w->active && w->seq != cur_seq) {
+        w->active = 0u;
+        w->retries = 0u;
+        w->req_ticks = 0ull;
+    }
+
+    if (!w->active) {
+        bool need_unpark = !want;
+        bool need_timer = (deadline != 0ull && deadline != ~0ULL && now >= deadline);
+        if (!need_unpark && !need_timer)
+            return P1605_WAKE_NOOP;
+        w->active = 1u;
+        w->seq = cur_seq;
+        w->retries = 0u;
+        w->req_ticks = now;
+        return need_unpark ? P1605_WAKE_UNPARK_SGI : P1605_WAKE_TIMER_SGI;
+    }
+
+    uint64_t dt = (now >= w->req_ticks) ? (now - w->req_ticks) : 0ull;
+    if (timeout_ticks > 0ull && dt >= timeout_ticks)
+        return P1605_WAKE_TRIP_TIMEOUT;
+    if (w->retries == 0u && retry1_ticks > 0ull && dt >= retry1_ticks) {
+        w->retries = 1u;
+        return P1605_WAKE_RETRY_SGI;
+    }
+    if (w->retries == 1u && retry2_ticks > 0ull && dt >= retry2_ticks) {
+        w->retries = 2u;
+        return P1605_WAKE_RETRY_SGI;
+    }
+    return P1605_WAKE_NOOP;
+}
+
+/* Legacy bounded 1 s supervisor step (kept for regression tests). */
 static inline uint32_t
 p1605_supervisor_step(bool want, bool mmio_ready, bool in_c2,
     uint32_t *wait_ticks, bool *arm_out)
@@ -367,14 +458,15 @@ p1605_supervisor_step(bool want, bool mmio_ready, bool in_c2,
 
 static inline bool
 p1605_big3_c2_admit(bool armed, uint32_t cpu_id, uint32_t phys_id,
-    bool done, bool mmio_ready, bool irq_pending, uint32_t attempts,
-    uint32_t smc_err, uint64_t now, uint64_t deadline, uint64_t min_ticks,
+    bool done_or_tripped, bool mmio_ready, bool irq_pending,
+    uint32_t attempts, uint32_t trial_limit, uint32_t smc_err,
+    uint64_t now, uint64_t deadline, uint64_t min_ticks,
     uint64_t tramp_entry_pa, uint64_t tramp_target_pa, uint64_t low_reset_pa,
     uint64_t reset_handler, uint64_t resume_idle_pa)
 {
-    if (!armed || done || !mmio_ready || irq_pending)
+    if (!armed || done_or_tripped || !mmio_ready || irq_pending)
         return false;
-    if (attempts >= P1605_TRIAL_LIMIT || smc_err != 0u)
+    if ((trial_limit != 0u && attempts >= trial_limit) || smc_err != 0u)
         return false;
     if (cpu_id == 0u || cpu_id >= 8u || phys_id != P1605_TARGET_BIG3_PHYS)
         return false;
