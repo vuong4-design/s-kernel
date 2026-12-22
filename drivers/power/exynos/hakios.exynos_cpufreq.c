@@ -174,6 +174,13 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p1596_mif676.h"
 #include "hakios.p1596_diag.h"
 #include "hakios.p1603_little_idle.h"
+#include "hakios.p8_soc_snapshot.h"
+#include "hakios.p1605_psci3b2.h"
+extern struct hakios_p1605_3b2_state hakios_p1605_3b2;
+extern void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
+extern void hakios_p1605_core13_on(void);
+extern void gic_v3_irq_signal(uint32_t phys_id);
+extern uint32_t psci_smp_hvc;
 extern int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4]);
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -1058,6 +1065,148 @@ static int p1603_lit455_stats(__unused struct sysctl_oid *o,__unused void *a,__u
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1603_lit455_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1603_lit455_stats,"A","P1603 qualified LITTLE 455 MHz deep-idle floor stats");
+static int64_t
+p1605_aff_big3_smc(void)
+{
+    register uint64_t x0 __asm__("x0") = (uint64_t)P1605_PSCI_AFFINITY_INFO64;
+    register uint64_t x1 __asm__("x1") = (uint64_t)P1605_TARGET_BIG3_PHYS;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    if (psci_smp_hvc) {
+        __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4","x5","x6","x7","memory");
+    } else {
+        __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4","x5","x6","x7","memory");
+    }
+    return (int64_t)x0;
+}
+static void
+p1605_3b2_tick(void)
+{
+    if (!p1603_on) return;
+    if (__atomic_load_n(&hakios_p1605_3b2.min_ticks, __ATOMIC_ACQUIRE) == 0ull) {
+        uint64_t t = 0;
+        nanoseconds_to_absolutetime((uint64_t)P1605_MIN_IDLE_MS * NSEC_PER_MSEC, &t);
+        __atomic_store_n(&hakios_p1605_3b2.min_ticks, t, __ATOMIC_RELEASE);
+    }
+    uint32_t done = __atomic_load_n(&hakios_p1605_3b2.done, __ATOMIC_ACQUIRE);
+    if (!done) {
+        uint32_t want = (hakios_p152_ready() && p1592_park.parked &&
+            hakios_display_requested_on() == 1 && !hakios_cpu_exit_mask) ? 1u : 0u;
+        if (want && !hakios_p1605_3b2.mmio_ready && !hakios_p1605_3b2.mmio_err) {
+            vm_offset_t pe = ml_io_map(P1605_PMU_EVT_PAGE_PA, 0x1000);
+            vm_offset_t bid = ml_io_map(P1605_INTR_BID_PA, 0x1000);
+            vm_offset_t gicd = ml_io_map(P1605_GICD_PA, 0x1000);
+            vm_offset_t gicc = ml_io_map(P1605_GICC_PA, 0x1000);
+            uint64_t lpa = 0, rpa = 0;
+            hakios_p1605_get_vectors(&lpa, &rpa);
+            if (pe && bid && gicd && gicc && lpa && (lpa & 0xfffu) == 0ull && rpa) {
+                hakios_p1605_3b2.pmu_evt_va = (uintptr_t)pe;
+                hakios_p1605_3b2.intr_bid_va = (uintptr_t)bid;
+                hakios_p1605_3b2.gicd_va = (uintptr_t)gicd;
+                hakios_p1605_3b2.gicc_va = (uintptr_t)gicc;
+                hakios_p1605_3b2.bid_en_before = *(volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
+                hakios_p1605_3b2.pmu_evt_before = *(volatile uint32_t *)(pe + P1605_PMU_EVT_GRP2_OFF);
+                struct hakios_p8_m3_snapshot snap;
+                if (hakios_p8_m3_snapshot(&snap) == 0 && snap.valid) {
+                    hakios_p1605_3b2.pmu_cfg_before = snap.cpu_config[3];
+                    hakios_p1605_3b2.pmu_stat_before = snap.cpu_status[3];
+                }
+                __atomic_store_n(&hakios_p1605_3b2.entry_pa, lpa, __ATOMIC_RELEASE);
+                hakios_p1605_3b2.resume_idle_pa = rpa;
+                __atomic_store_n(&hakios_p1605_3b2.mmio_ready, 1u, __ATOMIC_RELEASE);
+            } else {
+                hakios_p1605_3b2.mmio_err = 1u;
+                __atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+        __atomic_store_n(&hakios_p1605_3b2.armed, want, __ATOMIC_RELEASE);
+        if (!want || !hakios_p1605_3b2.mmio_ready) return;
+        static uint32_t prev_in_c2 = 0u;
+        static uint32_t prev_attempts = 0u;
+        uint32_t in_c2 = __atomic_load_n(&hakios_p1605_3b2.in_c2, __ATOMIC_ACQUIRE);
+        uint32_t cur_att = hakios_p1605_3b2.attempts;
+        if (in_c2 != prev_in_c2 || cur_att != prev_attempts) {
+            hakios_p1605_3b2.wait_ticks = 0u;
+            prev_in_c2 = in_c2;
+            prev_attempts = cur_att;
+        }
+        if (in_c2) {
+            hakios_p1605_3b2.wait_ticks++;
+            if (hakios_p1605_3b2.wait_ticks == 1u) {
+                struct hakios_p8_m3_snapshot snap;
+                if (hakios_p8_m3_snapshot(&snap) == 0 && snap.valid) {
+                    hakios_p1605_3b2.pmu_stat_in_c2 = snap.cpu_status[3];
+                    hakios_p1605_3b2.pmu_noncpu_in_c2 = snap.noncpu_status;
+                    hakios_p1605_3b2.c2_sampled = 1u;
+                }
+                hakios_p1605_3b2.aff_in_c2 = p1605_aff_big3_smc();
+                gic_v3_irq_signal(P1605_TARGET_BIG3_PHYS);
+                hakios_p1605_3b2.sgi_sent++;
+            } else if (hakios_p1605_3b2.wait_ticks == 3u) {
+                gic_v3_irq_signal(P1605_TARGET_BIG3_PHYS);
+                hakios_p1605_3b2.sgi_sent++;
+            } else if (hakios_p1605_3b2.wait_ticks >= 6u) {
+                hakios_p1605_core13_on();
+                hakios_p1605_3b2.timed_out = 1u;
+                __atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
+            }
+        } else {
+            hakios_p1605_3b2.wait_ticks++;
+            if (hakios_p1605_3b2.wait_ticks == 2u || hakios_p1605_3b2.wait_ticks == 5u || hakios_p1605_3b2.wait_ticks == 8u) {
+                /* Nudge parked BIG3 out of pre-armed WFI so it enters its C2 trial */
+                gic_v3_irq_signal(P1605_TARGET_BIG3_PHYS);
+                hakios_p1605_3b2.sgi_sent++;
+            }
+            if (hakios_p1605_3b2.wait_ticks >= 12u) {
+                __atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        return;
+    }
+    __atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
+    if (!hakios_p1605_3b2.logged) {
+        hakios_p1605_3b2.logged = 1u;
+        struct hakios_p8_m3_snapshot snap;
+        if (hakios_p8_m3_snapshot(&snap) == 0 && snap.valid)
+            hakios_p1605_3b2.pmu_stat_after = snap.cpu_status[3];
+        uint32_t ok_n = hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok;
+        uint64_t dmin_ns = 0, davg_ns = 0, dmax_ns = 0;
+        if (ok_n > 0u) {
+            absolutetime_to_nanoseconds(hakios_p1605_3b2.c2_dur_min, &dmin_ns);
+            absolutetime_to_nanoseconds(hakios_p1605_3b2.c2_dur_sum / ok_n, &davg_ns);
+            absolutetime_to_nanoseconds(hakios_p1605_3b2.c2_dur_max, &dmax_ns);
+        }
+        say("p1605-3b2-meta: big3_cpu=%u phys=0x%x reset_match=%u entry_pa=0x%llx resume_pa=0x%llx bid_en0=0x%x pmu_evt0=0x%x pmu_before=0x%x/0x%x mmio_err=%u\n",
+            hakios_p1605_3b2.big3_cpu, hakios_p1605_3b2.big3_phys, hakios_p1605_3b2.reset_match,
+            (unsigned long long)hakios_p1605_3b2.entry_pa, (unsigned long long)hakios_p1605_3b2.resume_idle_pa,
+            hakios_p1605_3b2.bid_en_before, hakios_p1605_3b2.pmu_evt_before,
+            hakios_p1605_3b2.pmu_cfg_before, hakios_p1605_3b2.pmu_stat_before, hakios_p1605_3b2.mmio_err);
+        say("p1605-3b2: trials=%u reset_ok=%u inline_ok=%u err=%u timeout=%u rc=%d pmu_c2=0x%x noncpu_c2=0x%x pmu_after=0x%x aff_c2=%lld sgi=%u min=%lluus avg=%lluus max=%lluus\n",
+            hakios_p1605_3b2.attempts, hakios_p1605_3b2.resume_reset_ok, hakios_p1605_3b2.resume_inline_ok,
+            hakios_p1605_3b2.smc_err, hakios_p1605_3b2.timed_out, hakios_p1605_3b2.last_rc,
+            hakios_p1605_3b2.pmu_stat_in_c2, hakios_p1605_3b2.pmu_noncpu_in_c2, hakios_p1605_3b2.pmu_stat_after,
+            (long long)hakios_p1605_3b2.aff_in_c2, hakios_p1605_3b2.sgi_sent,
+            (unsigned long long)(dmin_ns / 1000ull), (unsigned long long)(davg_ns / 1000ull),
+            (unsigned long long)(dmax_ns / 1000ull));
+    }
+}
+static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    uint32_t ok_n = hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok;
+    uint64_t davg_ns = 0;
+    if (ok_n > 0u) absolutetime_to_nanoseconds(hakios_p1605_3b2.c2_dur_sum / ok_n, &davg_ns);
+    char out[384];
+    snprintf(out,sizeof(out),"version=1 armed=%u done=%u in_c2=%u trials=%u reset_ok=%u inline_ok=%u err=%u timeout=%u rc=%d pmu_before=0x%x pmu_c2=0x%x pmu_after=0x%x aff_c2=%lld avg_us=%llu",
+        __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&hakios_p1605_3b2.in_c2,__ATOMIC_ACQUIRE),
+        hakios_p1605_3b2.attempts, hakios_p1605_3b2.resume_reset_ok, hakios_p1605_3b2.resume_inline_ok,
+        hakios_p1605_3b2.smc_err, hakios_p1605_3b2.timed_out, hakios_p1605_3b2.last_rc,
+        hakios_p1605_3b2.pmu_stat_before, hakios_p1605_3b2.pmu_stat_in_c2, hakios_p1605_3b2.pmu_stat_after,
+        (long long)hakios_p1605_3b2.aff_in_c2, (unsigned long long)(davg_ns / 1000ull));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p1605_psci3b2,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1605_psci3b2_sysctl,"A","P1605 Phase 3B-2 bounded BIG3 C2 powerdown and warm-reset resume stats");
 __attribute__((weak)) void hakios_p1593_wifi_pcie_state(unsigned *gated,unsigned *gates){if(gated)*gated=0;if(gates)*gates=0;}
 __attribute__((weak)) void hakios_p1593_wifi_stats_get(unsigned *ui_off,uint64_t *quiesced,unsigned *auto_pm){if(ui_off)*ui_off=0;if(quiesced)*quiesced=0;if(auto_pm)*auto_pm=0;}
 __attribute__((weak)) void hakios_p1593_bt_stats_get(unsigned *gated,unsigned *gates,uint64_t *sleeps){if(gated)*gated=0;if(gates)*gates=0;if(sleeps)*sleeps=0;}
@@ -3879,6 +4028,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			p127_guard();
 			hakios_p127_psr_poll();
 			p127_bus_poll(now);
+			p1605_3b2_tick();
 		}
 		p1533_tick(now);
 		decide(&clusters[0], now, (uint32_t)span_ms);

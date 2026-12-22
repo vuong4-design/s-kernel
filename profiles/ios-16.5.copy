@@ -22,3 +22,4 @@ xnu/files/psci_smp.c osfmk/arm64/psci_smp.c
 # Core PSCI cannot depend on BSD's sys/ include path. Install the exact
 # shared ABI in osfmk as well as the BSD driver-map destination.
 drivers/soc/exynos/hakios.p8_soc_snapshot.h osfmk/arm64/hakios.p8_soc_snapshot.h
+drivers/power/exynos/hakios.p1605_psci3b2.h osfmk/arm64/hakios.p1605_psci3b2.h

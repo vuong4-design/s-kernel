@@ -118,6 +118,7 @@ power/exynos bsd/dev/hakios.p1596_mif676.h
 power/exynos bsd/dev/hakios.p1596_diag.h
 power/exynos bsd/dev/hakios.p1596_diag_impl.h
 power/exynos bsd/dev/hakios.p1603_little_idle.h
+power/exynos bsd/dev/hakios.p1605_psci3b2.h
 power/exynos bsd/dev/hakios.scion_gov.c
 power/exynos bsd/dev/hakios.exynos_tmu.c
 power/exynos bsd/dev/hakios.exynos_tmu.h
