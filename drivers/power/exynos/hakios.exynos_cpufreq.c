@@ -178,6 +178,8 @@ extern uint64_t hakios_p1566_shadow_count(unsigned which,bool diff);
 #include "hakios.p1605_psci3b2.h"
 extern struct hakios_p1605_3b2_state hakios_p1605_3b2;
 extern void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
+extern bool hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tramp_src_out);
+extern void hakios_p1605_tramp_snapshot(struct hakios_p1605_tramp_data *out);
 extern void hakios_p1605_core13_on(void);
 extern void hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm);
 extern void hakios_p1605_fault_read(uint64_t *valid, uint64_t *esr, uint64_t *elr, uint64_t *far, uint64_t *src);
@@ -1102,9 +1104,13 @@ p1605_3b2_tick(void)
             vm_offset_t gicd = ml_io_map(P1605_GICD_PA, 0x1000);
             vm_offset_t gicc = ml_io_map(P1605_GICC_PA, 0x1000);
             vm_offset_t pmu0 = ml_io_map(P1605_PMU_BASE_PA, 0x1000);
-            uint64_t lpa = 0, rpa = 0;
+            uint64_t lpa = 0, rpa = 0, tpa = 0;
+            uint32_t tsrc = 0;
             hakios_p1605_get_vectors(&lpa, &rpa);
-            if (pe && bid && gicd && gicc && pmu0 && lpa && (lpa & 0xfffu) == 0ull && rpa) {
+            bool tramp_ok = (lpa && (lpa & 0xfffu) == 0ull) ?
+                hakios_p1605_tramp_init(lpa, &tpa, &tsrc) : false;
+            if (pe && bid && gicd && gicc && pmu0 && lpa && (lpa & 0xfffu) == 0ull && rpa &&
+                tramp_ok && p1605_tramp_pa_valid(tpa)) {
                 hakios_p1605_3b2.pmu_base_va = (uintptr_t)pmu0;
                 hakios_p1605_3b2.pmu_evt_va = (uintptr_t)pe;
                 hakios_p1605_3b2.intr_bid_va = (uintptr_t)bid;
@@ -1121,7 +1127,9 @@ p1605_3b2_tick(void)
                     hakios_p1605_3b2.pmu_cfg_before = snap.cpu_config[3];
                     hakios_p1605_3b2.pmu_stat_before = snap.cpu_status[3];
                 }
-                __atomic_store_n(&hakios_p1605_3b2.entry_pa, lpa, __ATOMIC_RELEASE);
+                hakios_p1605_3b2.tramp_src = tsrc;
+                __atomic_store_n(&hakios_p1605_3b2.tramp_target_pa, lpa, __ATOMIC_RELEASE);
+                __atomic_store_n(&hakios_p1605_3b2.entry_pa, tpa, __ATOMIC_RELEASE);
                 hakios_p1605_3b2.resume_idle_pa = rpa;
                 __atomic_store_n(&hakios_p1605_3b2.mmio_ready, 1u, __ATOMIC_RELEASE);
             } else {
@@ -1214,7 +1222,7 @@ p1605_3b2_tick(void)
     }
     __atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
     static uint32_t late_mask = 0u, late_stage = 0u, late_hits = 0u;
-    static uint64_t late_fv = 0ull;
+    static uint64_t late_tramp_hits = 0ull, late_fv = 0ull;
     static uint32_t late_ok_prev = 0u, late_inl_prev = 0u, late_rcv_prev = 0u;
     static uint32_t late_poll = 0u, late_logs = 0u;
     if (!hakios_p1605_3b2.logged) {
@@ -1225,11 +1233,14 @@ p1605_3b2_tick(void)
         struct hakios_p1605_resume_trace tr;
         bool disarm = p1605_should_disarm_trace(hakios_p1605_3b2.timed_out != 0u);
         hakios_p1605_trace_snapshot(&tr, disarm);
+        struct hakios_p1605_tramp_data td;
+        hakios_p1605_tramp_snapshot(&td);
         uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
         hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
         late_mask = tr.stage_mask;
         late_stage = tr.last_stage;
         late_hits = tr.reset_hits;
+        late_tramp_hits = td.hits;
         late_fv = fv;
         late_ok_prev = hakios_p1605_3b2.late_reset_ok;
         late_inl_prev = hakios_p1605_3b2.resume_inline_ok;
@@ -1272,6 +1283,13 @@ p1605_3b2_tick(void)
             hakios_p1605_3b2.gic_drv_target, hakios_p1605_3b2.big3_gic_target,
             hakios_p1605_3b2.big3_gic_isen0, hakios_p1605_3b2.big3_gic_spendsgi0,
             hakios_p1605_3b2.big3_gicc_ctlr, hakios_p1605_3b2.big3_gicc_pmr);
+        say("p1605-3b2-tramp: src=%u err=%u pa=0x%llx target=0x%llx magic=0x%llx hits=%llu el=0x%llx mpidr=0x%llx sctlr=0x%llx x0=0x%llx\n",
+            hakios_p1605_3b2.tramp_src, hakios_p1605_3b2.tramp_err,
+            (unsigned long long)hakios_p1605_3b2.entry_pa,
+            (unsigned long long)hakios_p1605_3b2.tramp_target_pa,
+            (unsigned long long)td.magic, (unsigned long long)td.hits,
+            (unsigned long long)td.current_el, (unsigned long long)td.mpidr,
+            (unsigned long long)td.sctlr, (unsigned long long)td.x0_in);
         say("p1605-3b2-trace: mask=0x%x last=%u hits=%u kept_armed=%u mpidr=0x%llx x21=0x%llx hdl=0x%llx sctlr=0x%llx sp=0x%llx fault=%llu esr=0x%llx elr=0x%llx far=0x%llx fsrc=%llu\n",
             tr.stage_mask, tr.last_stage, tr.reset_hits, disarm ? 0u : 1u,
             (unsigned long long)tr.mpidr, (unsigned long long)tr.x21_pa,
@@ -1284,25 +1302,29 @@ p1605_3b2_tick(void)
             late_poll = 0u;
             struct hakios_p1605_resume_trace tr;
             hakios_p1605_trace_snapshot(&tr, false);
+            struct hakios_p1605_tramp_data td;
+            hakios_p1605_tramp_snapshot(&td);
             uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
             hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
             uint32_t cur_late_ok = hakios_p1605_3b2.late_reset_ok;
             uint32_t cur_inl_ok = hakios_p1605_3b2.resume_inline_ok;
             uint32_t cur_rcv = hakios_p1605_3b2.rc_valid;
             if (p1605_late_trace_changed(late_mask, tr.stage_mask, late_stage, tr.last_stage,
-                late_hits, tr.reset_hits, late_fv, fv, late_ok_prev, cur_late_ok,
-                late_inl_prev, cur_inl_ok, late_rcv_prev, cur_rcv)) {
+                late_hits, tr.reset_hits, late_tramp_hits, td.hits, late_fv, fv,
+                late_ok_prev, cur_late_ok, late_inl_prev, cur_inl_ok, late_rcv_prev, cur_rcv)) {
                 late_mask = tr.stage_mask;
                 late_stage = tr.last_stage;
                 late_hits = tr.reset_hits;
+                late_tramp_hits = td.hits;
                 late_fv = fv;
                 late_ok_prev = cur_late_ok;
                 late_inl_prev = cur_inl_ok;
                 late_rcv_prev = cur_rcv;
                 late_logs++;
-                say("p1605-3b2-late: late_ok=%u inline_ok=%u rc_valid=%u rc=%d mask=0x%x last=%u hits=%u fault=%llu esr=0x%llx elr=0x%llx far=0x%llx fsrc=%llu\n",
+                say("p1605-3b2-late: late_ok=%u inline_ok=%u rc_valid=%u rc=%d mask=0x%x last=%u hits=%u tramp_hits=%llu tramp_el=0x%llx fault=%llu esr=0x%llx elr=0x%llx far=0x%llx fsrc=%llu\n",
                     cur_late_ok, cur_inl_ok, cur_rcv, hakios_p1605_3b2.last_rc,
                     tr.stage_mask, tr.last_stage, tr.reset_hits,
+                    (unsigned long long)td.hits, (unsigned long long)td.current_el,
                     (unsigned long long)fv, (unsigned long long)fesr,
                     (unsigned long long)felr, (unsigned long long)ffar, (unsigned long long)fsrc);
             }
@@ -1315,16 +1337,21 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     if (ok_n > 0u) absolutetime_to_nanoseconds(hakios_p1605_3b2.c2_dur_sum / ok_n, &davg_ns);
     struct hakios_p1605_resume_trace tr;
     hakios_p1605_trace_snapshot(&tr, false);
+    struct hakios_p1605_tramp_data td;
+    hakios_p1605_tramp_snapshot(&td);
     uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
     hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
-    char out[640];
-    snprintf(out,sizeof(out),"version=3 armed=%u done=%u in_c2=%u trials=%u reset_ok=%u inline_ok=%u late_ok=%u err=%u timeout=%u want_drop=%u rc_valid=%u rc=%d cpu_inf=0x%x/0x%x/0x%x gic_t=0x%x/0x%x g2en_t1=0x%x pmu_before=0x%x pmu_t1=0x%x pmu_t3=0x%x pmu_t6=0x%x pmu_after=0x%x aff_c2=%lld trace_mask=0x%x trace_last=%u trace_hits=%u fault=%llu avg_us=%llu",
+    char out[768];
+    snprintf(out,sizeof(out),"version=4 armed=%u done=%u in_c2=%u trials=%u reset_ok=%u inline_ok=%u late_ok=%u err=%u timeout=%u want_drop=%u rc_valid=%u rc=%d tramp_src=%u tramp_err=%u tramp_pa=0x%llx tramp_hits=%llu tramp_el=0x%llx cpu_inf=0x%x/0x%x/0x%x gic_t=0x%x/0x%x g2en_t1=0x%x pmu_before=0x%x pmu_t1=0x%x pmu_t3=0x%x pmu_t6=0x%x pmu_after=0x%x aff_c2=%lld trace_mask=0x%x trace_last=%u trace_hits=%u fault=%llu avg_us=%llu",
         __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.in_c2,__ATOMIC_ACQUIRE),
         hakios_p1605_3b2.attempts, hakios_p1605_3b2.resume_reset_ok, hakios_p1605_3b2.resume_inline_ok,
         hakios_p1605_3b2.late_reset_ok, hakios_p1605_3b2.smc_err, hakios_p1605_3b2.timed_out,
         hakios_p1605_3b2.want_dropped_in_c2, hakios_p1605_3b2.rc_valid, hakios_p1605_3b2.last_rc,
+        hakios_p1605_3b2.tramp_src, hakios_p1605_3b2.tramp_err,
+        (unsigned long long)hakios_p1605_3b2.entry_pa,
+        (unsigned long long)td.hits, (unsigned long long)td.current_el,
         hakios_p1605_3b2.cpu_inform_before, hakios_p1605_3b2.cpu_inform_t1, hakios_p1605_3b2.cpu_inform_after,
         hakios_p1605_3b2.gic_drv_target, hakios_p1605_3b2.big3_gic_target, hakios_p1605_3b2.bid_g2en_t1,
         hakios_p1605_3b2.pmu_stat_before, hakios_p1605_3b2.pmu_stat_in_c2,
