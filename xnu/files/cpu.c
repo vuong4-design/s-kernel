@@ -119,8 +119,8 @@ extern void hakios_p1605_fault_clear(void);
 #endif
 void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
 bool hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tramp_src_out);
-void hakios_p1605_tramp_snapshot(struct hakios_p1605_tramp_data *out);
-void hakios_p1605_core13_on(void);
+void hakios_p1605_tramp_snapshot(uint32_t slot, struct hakios_p1605_tramp_data *out);
+void hakios_p1605_core_on(uint32_t slot);
 void hakios_p1605_trace_c_stage(uint32_t phys_id, uint32_t stage);
 void hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm);
 void
@@ -175,27 +175,36 @@ hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tr
 		return false;
 	}
 	volatile uint32_t *code = (volatile uint32_t *)va;
-	for (uint32_t i = 0; i < 64u; i++)
+	for (uint32_t i = 0; i < 96u; i++) /* 0x00..0x17f covers code + 4x64B slots */
 		code[i] = 0u;
 	for (uint32_t i = 0; i < P1605_TRAMP_INSN_COUNT; i++)
 		code[i] = insns[i];
-	volatile struct hakios_p1605_tramp_data *td =
-	    (volatile struct hakios_p1605_tramp_data *)(va + P1605_TRAMP_DATA_OFF);
-	td->magic = P1605_TRAMP_MAGIC;
-	td->hits = 0ull;
-	td->current_el = 0ull;
-	td->mpidr = 0ull;
-	td->sctlr = 0ull;
-	td->x0_in = 0ull;
-	td->rsv0 = 0ull;
-	td->rsv1 = 0ull;
+	for (uint32_t s = 0; s < P1605_BIG_CORES; s++) {
+		volatile struct hakios_p1605_tramp_data *td =
+		    (volatile struct hakios_p1605_tramp_data *)(va + P1605_TRAMP_DATA_OFF + s * P1605_TRAMP_SLOT_STRIDE);
+		td->magic = P1605_TRAMP_MAGIC;
+		td->hits = 0ull;
+		td->current_el = 0ull;
+		td->mpidr = 0ull;
+		td->sctlr = 0ull;
+		td->x0_in = 0ull;
+		td->rsv0 = 0ull;
+		td->rsv1 = 0ull;
+	}
 	if (src == 1u)
 		FlushPoC_DcacheRegion(va, 0x1000u);
 	__builtin_arm_dsb(DSB_SY);
 	__builtin_arm_isb(ISB_SY);
-	/* Verify real writable DRAM readback before trusting this <4 GB page */
-	if (td->magic != P1605_TRAMP_MAGIC || code[0] != insns[0] ||
-	    code[P1605_TRAMP_INSN_COUNT - 1u] != insns[P1605_TRAMP_INSN_COUNT - 1u]) {
+	/* Verify real writable DRAM readback on code + all 4 telemetry slots */
+	bool ok = (code[0] == insns[0] &&
+	    code[P1605_TRAMP_INSN_COUNT - 1u] == insns[P1605_TRAMP_INSN_COUNT - 1u]);
+	for (uint32_t s = 0; s < P1605_BIG_CORES && ok; s++) {
+		volatile const struct hakios_p1605_tramp_data *td =
+		    (volatile const struct hakios_p1605_tramp_data *)(va + P1605_TRAMP_DATA_OFF + s * P1605_TRAMP_SLOT_STRIDE);
+		if (td->magic != P1605_TRAMP_MAGIC)
+			ok = false;
+	}
+	if (!ok) {
 		if (src == 1u)
 			kmem_free(kernel_map, va, PAGE_SIZE);
 		hakios_p1605_3b2.tramp_err = 4u;
@@ -209,19 +218,22 @@ hakios_p1605_tramp_init(uint64_t target_pa, uint64_t *tramp_pa_out, uint32_t *tr
 	return true;
 }
 void
-hakios_p1605_tramp_snapshot(struct hakios_p1605_tramp_data *out)
+hakios_p1605_tramp_snapshot(uint32_t slot, struct hakios_p1605_tramp_data *out)
 {
 	if (out == NULL)
 		return;
 	bzero(out, sizeof(*out));
+	if (slot >= P1605_BIG_CORES)
+		return;
 	uintptr_t tva = hakios_p1605_3b2.tramp_va;
 	if (tva == 0)
 		return;
+	uintptr_t off = P1605_TRAMP_DATA_OFF + slot * P1605_TRAMP_SLOT_STRIDE;
 	if (hakios_p1605_3b2.tramp_src == 1u)
-		FlushPoC_DcacheRegion((vm_offset_t)(tva + P1605_TRAMP_DATA_OFF), sizeof(*out));
+		FlushPoC_DcacheRegion((vm_offset_t)(tva + off), sizeof(*out));
 	__builtin_arm_dsb(DSB_SY);
 	volatile const struct hakios_p1605_tramp_data *td =
-	    (volatile const struct hakios_p1605_tramp_data *)(tva + P1605_TRAMP_DATA_OFF);
+	    (volatile const struct hakios_p1605_tramp_data *)(tva + off);
 	out->magic = td->magic;
 	out->hits = td->hits;
 	out->current_el = td->current_el;
@@ -259,87 +271,114 @@ hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm)
 		__builtin_arm_dsb(DSB_SY);
 	}
 }
-static inline void
-p1605_core13_off(void)
+static inline boolean_t
+p1605_bridge_lock_irqsave(void)
 {
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	while (__atomic_exchange_n(&hakios_p1605_3b2.bridge_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+	return istate;
+}
+static inline void
+p1605_bridge_unlock_irqrestore(boolean_t istate)
+{
+	__atomic_store_n(&hakios_p1605_3b2.bridge_lock, 0u, __ATOMIC_RELEASE);
+	ml_set_interrupts_enabled(istate);
+}
+static inline void
+p1605_core_off(uint32_t slot)
+{
+	if (slot >= P1605_BIG_CORES) return;
 	uintptr_t pmu0 = hakios_p1605_3b2.pmu_base_va;
 	uintptr_t bid = hakios_p1605_3b2.intr_bid_va;
 	uintptr_t evt = hakios_p1605_3b2.pmu_evt_va;
 	if (pmu0 == 0 || bid == 0 || evt == 0) return;
-	__atomic_store_n(&hakios_p1605_3b2.wake_bridge_active, 1u, __ATOMIC_RELEASE);
-	/* Step (a): Samsung pmucal_powermode_hint(CPU_INFORM_C2) at 0x1406087c */
-	volatile uint32_t *ci = (volatile uint32_t *)(pmu0 + P1605_CPU_INFORM_BIG3_OFF);
+	uint32_t bit = p1605_big_slot_bit(slot);
+	struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[slot];
+	__atomic_store_n(&cs->wake_bridge_active, 1u, __ATOMIC_RELEASE);
+	/* Step (a): Samsung pmucal_powermode_hint(CPU_INFORM_C2) for BIG slot 0..3 */
+	volatile uint32_t *ci = (volatile uint32_t *)(pmu0 + p1605_big_slot_cpu_inform_off(slot));
 	uint32_t ci_cur = *ci;
 	if (p1605_reg_needs_write(ci_cur, P1605_CPU_INFORM_C2))
 		*ci = P1605_CPU_INFORM_C2;
 	__builtin_arm_dsb(DSB_SY);
-	/* Step (b): Samsung core13_off (#ifndef ACPM_FRAMEWORK) */
+	/* Step (b): Spinlock-protected shared wake-bridge RMW (core10..13_off) */
+	boolean_t istate = p1605_bridge_lock_irqsave();
 	volatile uint32_t *g2_en = (volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
 	volatile uint32_t *g1_up = (volatile uint32_t *)(bid + P1605_GRP1_UPEND_OFF);
 	volatile uint32_t *g1_cl = (volatile uint32_t *)(bid + P1605_GRP1_CLEAR_OFF);
 	volatile uint32_t *pe_en = (volatile uint32_t *)(evt + P1605_PMU_EVT_GRP2_OFF);
 	uint32_t g2_cur = *g2_en;
-	uint32_t g2_want = g2_cur | P1605_BIG3_BIT;
+	uint32_t g2_want = g2_cur | bit;
 	if (p1605_reg_needs_write(g2_cur, g2_want))
 		*g2_en = g2_want;
-	if ((*g1_up & P1605_BIG3_BIT) != 0u)
-		*g1_cl = P1605_BIG3_BIT;
+	if ((*g1_up & bit) != 0u)
+		*g1_cl = bit;
 	uint32_t pe_cur = *pe_en;
-	uint32_t pe_want = pe_cur | P1605_BIG3_BIT;
+	uint32_t pe_want = pe_cur | bit;
 	if (p1605_reg_needs_write(pe_cur, pe_want))
 		*pe_en = pe_want;
 	__builtin_arm_dsb(DSB_SY);
+	p1605_bridge_unlock_irqrestore(istate);
 }
 void
-hakios_p1605_core13_on(void)
+hakios_p1605_core_on(uint32_t slot)
 {
+	if (slot >= P1605_BIG_CORES) return;
 	uintptr_t pmu0 = hakios_p1605_3b2.pmu_base_va;
 	uintptr_t bid = hakios_p1605_3b2.intr_bid_va;
 	uintptr_t evt = hakios_p1605_3b2.pmu_evt_va;
 	if (pmu0 == 0 || bid == 0 || evt == 0) return;
-	if (__atomic_exchange_n(&hakios_p1605_3b2.wake_bridge_active, 0u, __ATOMIC_ACQ_REL) == 0u)
+	struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[slot];
+	if (__atomic_exchange_n(&cs->wake_bridge_active, 0u, __ATOMIC_ACQ_REL) == 0u)
 		return;
-	/* Step (a): Restore exact saved CPU_INFORM[7] value (cpu_inform_before) */
-	volatile uint32_t *ci = (volatile uint32_t *)(pmu0 + P1605_CPU_INFORM_BIG3_OFF);
+	uint32_t bit = p1605_big_slot_bit(slot);
+	/* Step (a): Restore exact saved CPU_INFORM[4+slot] value */
+	volatile uint32_t *ci = (volatile uint32_t *)(pmu0 + p1605_big_slot_cpu_inform_off(slot));
 	uint32_t ci_cur = *ci;
-	uint32_t ci_want = hakios_p1605_3b2.cpu_inform_before;
+	uint32_t ci_want = cs->cpu_inform_before;
 	if (p1605_reg_needs_write(ci_cur, ci_want))
 		*ci = ci_want;
-	/* Step (b): Restore exact saved wake-bridge bits */
+	/* Step (b): Spinlock-protected shared wake-bridge bit restore (core10..13_on) */
+	boolean_t istate = p1605_bridge_lock_irqsave();
 	volatile uint32_t *g2_en = (volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
 	volatile uint32_t *g2_up = (volatile uint32_t *)(bid + P1605_GRP2_UPEND_OFF);
 	volatile uint32_t *g2_cl = (volatile uint32_t *)(bid + P1605_GRP2_CLEAR_OFF);
 	volatile uint32_t *pe_en = (volatile uint32_t *)(evt + P1605_PMU_EVT_GRP2_OFF);
 	uint32_t g2_cur = *g2_en;
-	uint32_t g2_want = p1605_restore_bit(g2_cur, hakios_p1605_3b2.bid_en_before, P1605_BIG3_BIT);
+	uint32_t g2_want = p1605_restore_bit(g2_cur, hakios_p1605_3b2.bid_en_before, bit);
 	if (p1605_reg_needs_write(g2_cur, g2_want))
 		*g2_en = g2_want;
-	if ((*g2_up & P1605_BIG3_BIT) != 0u)
-		*g2_cl = P1605_BIG3_BIT;
+	if ((*g2_up & bit) != 0u)
+		*g2_cl = bit;
 	uint32_t pe_cur = *pe_en;
-	uint32_t pe_want = p1605_restore_bit(pe_cur, hakios_p1605_3b2.pmu_evt_before, P1605_BIG3_BIT);
+	uint32_t pe_want = p1605_restore_bit(pe_cur, hakios_p1605_3b2.pmu_evt_before, bit);
 	if (p1605_reg_needs_write(pe_cur, pe_want))
 		*pe_en = pe_want;
 	__builtin_arm_dsb(DSB_SY);
-	hakios_p1605_3b2.cpu_inform_after = *ci;
+	cs->cpu_inform_after = *ci;
 	hakios_p1605_3b2.bid_en_after = *g2_en;
 	hakios_p1605_3b2.pmu_evt_after = *pe_en;
+	p1605_bridge_unlock_irqrestore(istate);
 }
 static inline void
-p1605_gicv2_cpu_resume(void)
+p1605_gicv2_cpu_resume(uint32_t slot)
 {
+	if (slot >= P1605_BIG_CORES) return;
 	uintptr_t gicd = hakios_p1605_3b2.gicd_va;
 	uintptr_t gicc = hakios_p1605_3b2.gicc_va;
 	if (gicd == 0 || gicc == 0) return;
-	if (hakios_p1605_3b2.big3_gic_saved) {
+	struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[slot];
+	if (cs->gic_saved) {
 		for (uint32_t i = 0; i < 8u; i++)
-			*(volatile uint32_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + i * 4u) = hakios_p1605_3b2.big3_gic_iprio[i];
+			*(volatile uint32_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + i * 4u) = cs->gic_iprio[i];
 	} else {
 		*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_SGI_SIGNAL) = P1605_GIC_PRIORITY_DEF;
 		*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_SGI_STOP) = P1605_GIC_PRIORITY_DEF;
 		*(volatile uint8_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + P1605_GIC_INTID_VTIMER) = P1605_GIC_PRIORITY_DEF;
 	}
-	uint32_t isen = (hakios_p1605_3b2.big3_gic_saved ? hakios_p1605_3b2.big3_gic_isen0 : 0u) |
+	uint32_t isen = (cs->gic_saved ? cs->gic_isen0 : 0u) |
 	    (1u << P1605_GIC_SGI_SIGNAL) | (1u << P1605_GIC_SGI_STOP) | (1u << P1605_GIC_INTID_VTIMER);
 	*(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF) = isen;
 	uint32_t dctlr = *(volatile uint32_t *)(gicd + P1605_GICD_CTLR_OFF);
@@ -347,10 +386,9 @@ p1605_gicv2_cpu_resume(void)
 		*(volatile uint32_t *)(gicd + P1605_GICD_CTLR_OFF) = dctlr | 1u;
 	*(volatile uint32_t *)(gicc + P1605_GICC_APR0_OFF) = 0u;
 	*(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF) =
-	    (hakios_p1605_3b2.big3_gic_saved && hakios_p1605_3b2.big3_gicc_pmr != 0u)
-	    ? hakios_p1605_3b2.big3_gicc_pmr : 0xf0u;
+	    (cs->gic_saved && cs->gicc_pmr != 0u) ? cs->gicc_pmr : 0xf0u;
 	*(volatile uint32_t *)(gicc + P1605_GICC_BPR_OFF) =
-	    hakios_p1605_3b2.big3_gic_saved ? hakios_p1605_3b2.big3_gicc_bpr : 0u;
+	    cs->gic_saved ? cs->gicc_bpr : 0u;
 	uint32_t cctlr = *(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF);
 	*(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF) = (cctlr & ((1u << 5) | (1u << 6))) | 1u;
 	__builtin_arm_dsb(DSB_SY);
@@ -966,10 +1004,13 @@ cpu_idle(void)
 			p12_began = mach_absolute_time();
 		bool p1605_slept = false;
 #if defined(GENERIC_PSCI_SMP)
-		if (__improbable(__atomic_load_n(&hakios_p1605_3b2.armed, __ATOMIC_ACQUIRE) != 0u &&
+		int p1605_slot = p1605_big_core_slot(cpu_data_ptr->cpu_phys_id);
+		if (__improbable(p1605_slot >= 0 &&
+		    __atomic_load_n(&hakios_p1605_3b2.armed, __ATOMIC_ACQUIRE) != 0u &&
 		    __atomic_load_n(&hakios_p1605_3b2.done, __ATOMIC_ACQUIRE) == 0u &&
-		    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u &&
-		    cpu_data_ptr->cpu_phys_id == P1605_TARGET_BIG3_PHYS)) {
+		    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u)) {
+			uint32_t slot = (uint32_t)p1605_slot;
+			struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[slot];
 			uint64_t p1605_now = mach_absolute_time();
 			uint64_t p1605_min = __atomic_load_n(&hakios_p1605_3b2.min_ticks, __ATOMIC_ACQUIRE);
 			uint64_t lpa = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
@@ -977,80 +1018,82 @@ cpu_idle(void)
 			uint64_t epa = __atomic_load_n(&hakios_p1605_3b2.entry_pa, __ATOMIC_ACQUIRE);
 			uint64_t tpa = __atomic_load_n(&hakios_p1605_3b2.tramp_target_pa, __ATOMIC_ACQUIRE);
 			uint64_t rh = (uint64_t)cpu_data_ptr->cpu_reset_handler;
-			hakios_p1605_3b2.big3_cpu = p12_id;
-			hakios_p1605_3b2.big3_phys = cpu_data_ptr->cpu_phys_id;
-			hakios_p1605_3b2.reset_handler = rh;
-			hakios_p1605_3b2.resume_idle_pa = rpa;
-			hakios_p1605_3b2.reset_match = (rh == rpa) ? 1u : 0u;
-			if (p1605_big3_c2_admit(true, p12_id, cpu_data_ptr->cpu_phys_id,
+			cs->cpu_id = p12_id;
+			cs->phys_id = cpu_data_ptr->cpu_phys_id;
+			cs->reset_handler = rh;
+			cs->reset_match = (rh == rpa) ? 1u : 0u;
+			if (p1605_big_c2_admit(true, p12_id, cpu_data_ptr->cpu_phys_id,
 			    false, __atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) != 0u,
-			    cpu_interrupt_is_pending(), hakios_p1605_3b2.attempts, P1605_TRIAL_LIMIT,
-			    hakios_p1605_3b2.smc_err, p1605_now, cpu_data_ptr->rtcPop, p1605_min,
+			    cpu_interrupt_is_pending(), cs->attempts, P1605_TRIAL_LIMIT,
+			    cs->smc_err, p1605_now, cpu_data_ptr->rtcPop, p1605_min,
 			    epa, tpa, lpa, rh, rpa)) {
-				uint32_t cur_seq = __atomic_add_fetch(&hakios_p1605_3b2.attempts, 1u, __ATOMIC_ACQ_REL);
-				__atomic_store_n(&hakios_p1605_3b2.c2_deadline, cpu_data_ptr->rtcPop, __ATOMIC_RELEASE);
-				hakios_p1605_3b2.rc_valid = 0u;
-				hakios_p1605_3b2.c2_enter_ticks = mach_absolute_time();
+				uint32_t cur_seq = __atomic_add_fetch(&cs->attempts, 1u, __ATOMIC_ACQ_REL);
+				__atomic_store_n(&cs->c2_deadline, cpu_data_ptr->rtcPop, __ATOMIC_RELEASE);
+				cs->rc_valid = 0u;
+				cs->c2_enter_ticks = mach_absolute_time();
 				if (cur_seq == 1u) {
 					uintptr_t gicd = hakios_p1605_3b2.gicd_va;
 					uintptr_t gicc = hakios_p1605_3b2.gicc_va;
 					if (gicd != 0 && gicc != 0) {
-						hakios_p1605_3b2.big3_gic_target = (uint32_t)(*(volatile uint8_t *)(gicd + P1605_GICD_ITARGETSR0_OFF));
-						hakios_p1605_3b2.big3_gic_isen0 = *(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF);
-						hakios_p1605_3b2.big3_gic_spendsgi0 = *(volatile uint32_t *)(gicd + P1605_GICD_SPENDSGIR0_OFF);
+						cs->gic_target = (uint32_t)(*(volatile uint8_t *)(gicd + P1605_GICD_ITARGETSR0_OFF));
+						cs->gic_isen0 = *(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF);
+						cs->gic_spendsgi0 = *(volatile uint32_t *)(gicd + P1605_GICD_SPENDSGIR0_OFF);
 						for (uint32_t gi = 0; gi < 8u; gi++)
-							hakios_p1605_3b2.big3_gic_iprio[gi] = *(volatile uint32_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + gi * 4u);
-						hakios_p1605_3b2.big3_gicc_ctlr = *(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF);
-						hakios_p1605_3b2.big3_gicc_pmr = *(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF);
-						hakios_p1605_3b2.big3_gicc_bpr = *(volatile uint32_t *)(gicc + P1605_GICC_BPR_OFF);
-						hakios_p1605_3b2.big3_gic_saved = 1u;
+							cs->gic_iprio[gi] = *(volatile uint32_t *)(gicd + P1605_GICD_IPRIORITYR_OFF + gi * 4u);
+						cs->gicc_ctlr = *(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF);
+						cs->gicc_pmr = *(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF);
+						cs->gicc_bpr = *(volatile uint32_t *)(gicc + P1605_GICC_BPR_OFF);
+						cs->gic_saved = 1u;
 					}
 				}
-				hakios_p1605_fault_clear();
-				hakios_p1605_resume_trace = (struct hakios_p1605_resume_trace){ .armed = 1u };
-				FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
-				if (hakios_p1605_3b2.tramp_va != 0) {
-					if (cur_seq == 1u) {
-						volatile struct hakios_p1605_tramp_data *td =
-						    (volatile struct hakios_p1605_tramp_data *)(hakios_p1605_3b2.tramp_va + P1605_TRAMP_DATA_OFF);
-						td->hits = 0ull;
-						td->current_el = 0ull;
-						td->mpidr = 0ull;
-						td->sctlr = 0ull;
-						td->x0_in = 0ull;
-					}
+				if (slot == 3u) {
+					hakios_p1605_fault_clear();
+					hakios_p1605_resume_trace = (struct hakios_p1605_resume_trace){ .armed = 1u };
+					FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
+				}
+				if (hakios_p1605_3b2.tramp_va != 0 && cur_seq == 1u) {
+					uintptr_t off = P1605_TRAMP_DATA_OFF + slot * P1605_TRAMP_SLOT_STRIDE;
+					volatile struct hakios_p1605_tramp_data *td =
+					    (volatile struct hakios_p1605_tramp_data *)(hakios_p1605_3b2.tramp_va + off);
+					td->hits = 0ull;
+					td->current_el = 0ull;
+					td->mpidr = 0ull;
+					td->sctlr = 0ull;
+					td->x0_in = 0ull;
 					if (hakios_p1605_3b2.tramp_src == 1u)
-						FlushPoC_DcacheRegion((vm_offset_t)(hakios_p1605_3b2.tramp_va + P1605_TRAMP_DATA_OFF),
+						FlushPoC_DcacheRegion((vm_offset_t)(hakios_p1605_3b2.tramp_va + off),
 						    sizeof(struct hakios_p1605_tramp_data));
 					__builtin_arm_dsb(DSB_SY);
 				}
-				p1605_core13_off();
-				__atomic_store_n(&hakios_p1605_3b2.in_c2, 1u, __ATOMIC_RELEASE);
+				p1605_core_off(slot);
+				__atomic_store_n(&cs->in_c2, 1u, __ATOMIC_RELEASE);
 				CleanPoC_DcacheRegion((vm_offset_t)cpu_data_ptr, sizeof(*cpu_data_ptr));
-				CleanPoC_DcacheRegion((vm_offset_t)&hakios_p1605_3b2, sizeof(hakios_p1605_3b2));
+				CleanPoC_DcacheRegion((vm_offset_t)cs, sizeof(*cs));
 				__builtin_arm_dsb(DSB_SY);
 				int32_t rc = p1605_c2_smc(P1605_STATE_CORE_C2, epa);
 				/* Reached only on early wakeup (pending IRQ) or SMC error */
-				__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);
-				hakios_p1605_core13_on();
-				uint64_t dt = mach_absolute_time() - hakios_p1605_3b2.c2_enter_ticks;
-				hakios_p1605_3b2.last_rc = rc;
-				hakios_p1605_3b2.rc_valid = 1u;
-				__atomic_exchange_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_ACQ_REL);
+				if (slot == 3u)
+					__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);
+				hakios_p1605_core_on(slot);
+				uint64_t dt = mach_absolute_time() - cs->c2_enter_ticks;
+				cs->last_rc = rc;
+				cs->rc_valid = 1u;
+				__atomic_exchange_n(&cs->in_c2, 0u, __ATOMIC_ACQ_REL);
 				if (rc == 0) {
-					hakios_p1605_3b2.resume_inline_ok++;
-					if (__atomic_load_n(&hakios_p1605_3b2.sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
-						hakios_p1605_3b2.wake_natural++;
-					hakios_p1605_3b2.c2_dur_sum += dt;
-					if ((hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok) == 1u || dt < hakios_p1605_3b2.c2_dur_min)
-						hakios_p1605_3b2.c2_dur_min = dt;
-					if (dt > hakios_p1605_3b2.c2_dur_max)
-						hakios_p1605_3b2.c2_dur_max = dt;
+					cs->resume_inline_ok++;
+					if (__atomic_load_n(&cs->sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
+						cs->wake_natural++;
+					cs->c2_dur_sum += dt;
+					if ((cs->resume_reset_ok + cs->resume_inline_ok) == 1u || dt < cs->c2_dur_min)
+						cs->c2_dur_min = dt;
+					if (dt > cs->c2_dur_max)
+						cs->c2_dur_max = dt;
 					p1605_slept = true;
 					if (P1605_TRIAL_LIMIT != 0u && cur_seq >= P1605_TRIAL_LIMIT)
 						__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 				} else {
-					hakios_p1605_3b2.smc_err++;
+					cs->smc_err++;
+					hakios_p1605_3b2.trip_slot = slot;
 					__atomic_store_n(&hakios_p1605_3b2.tripped, 1u, __ATOMIC_RELEASE);
 					__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 					__atomic_store_n(&hakios_p1605_3b2.armed, 0u, __ATOMIC_RELEASE);
@@ -1148,37 +1191,41 @@ cpu_idle_exit(boolean_t from_reset)
 	if (from_reset) {
 #if defined(GENERIC_PSCI_SMP)
 		bool p1605_resumed = false;
-		if (cpu_data_ptr->cpu_phys_id == P1605_TARGET_BIG3_PHYS &&
-		    __atomic_exchange_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_ACQ_REL) != 0u) {
-			uint32_t cur_seq = __atomic_load_n(&hakios_p1605_3b2.attempts, __ATOMIC_ACQUIRE);
-			p1605_resumed = true;
-			hakios_p1605_core13_on();
-			p1605_gicv2_cpu_resume();
-			ClearIdlePop(TRUE);
-			uint64_t dt = mach_absolute_time() - hakios_p1605_3b2.c2_enter_ticks;
-			hakios_p1605_3b2.last_rc = 0;
-			hakios_p1605_3b2.rc_valid = 1u;
-			if (__atomic_load_n(&hakios_p1605_3b2.timed_out, __ATOMIC_ACQUIRE) == 0u &&
-			    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u) {
-				hakios_p1605_3b2.resume_reset_ok++;
-				if (__atomic_load_n(&hakios_p1605_3b2.sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
-					hakios_p1605_3b2.wake_natural++;
-				hakios_p1605_3b2.c2_dur_sum += dt;
-				uint32_t ok_n = hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok;
-				if (ok_n == 1u || dt < hakios_p1605_3b2.c2_dur_min)
-					hakios_p1605_3b2.c2_dur_min = dt;
-				if (dt > hakios_p1605_3b2.c2_dur_max)
-					hakios_p1605_3b2.c2_dur_max = dt;
-			} else {
-				hakios_p1605_3b2.late_reset_ok++;
+		int p1605_slot = p1605_big_core_slot(cpu_data_ptr->cpu_phys_id);
+		if (p1605_slot >= 0) {
+			uint32_t slot = (uint32_t)p1605_slot;
+			struct hakios_p1605_core_state *cs = &hakios_p1605_3b2.cores[slot];
+			if (__atomic_exchange_n(&cs->in_c2, 0u, __ATOMIC_ACQ_REL) != 0u) {
+				uint32_t cur_seq = __atomic_load_n(&cs->attempts, __ATOMIC_ACQUIRE);
+				p1605_resumed = true;
+				hakios_p1605_core_on(slot);
+				p1605_gicv2_cpu_resume(slot);
+				ClearIdlePop(TRUE);
+				uint64_t dt = mach_absolute_time() - cs->c2_enter_ticks;
+				cs->last_rc = 0;
+				cs->rc_valid = 1u;
+				if (__atomic_load_n(&cs->timed_out, __ATOMIC_ACQUIRE) == 0u &&
+				    __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE) == 0u) {
+					cs->resume_reset_ok++;
+					if (__atomic_load_n(&cs->sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
+						cs->wake_natural++;
+					cs->c2_dur_sum += dt;
+					uint32_t ok_n = cs->resume_reset_ok + cs->resume_inline_ok;
+					if (ok_n == 1u || dt < cs->c2_dur_min)
+						cs->c2_dur_min = dt;
+					if (dt > cs->c2_dur_max)
+						cs->c2_dur_max = dt;
+				} else {
+					cs->late_reset_ok++;
+				}
+				if (P1605_TRIAL_LIMIT != 0u && cur_seq >= P1605_TRIAL_LIMIT)
+					__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 			}
-			if (P1605_TRIAL_LIMIT != 0u && cur_seq >= P1605_TRIAL_LIMIT)
-				__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 		}
 #endif
 		configure_coresight_registers(cpu_data_ptr);
 #if defined(GENERIC_PSCI_SMP)
-		if (p1605_resumed) {
+		if (p1605_resumed && cpu_data_ptr->cpu_phys_id == P1605_TARGET_BIG3_PHYS) {
 			hakios_p1605_trace_c_stage(cpu_data_ptr->cpu_phys_id, P1605_STAGE_IDLE_EXIT_DONE);
 			__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);
 		}

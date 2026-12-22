@@ -5,10 +5,10 @@
 static uint64_t
 decode_tramp_target(const uint32_t insns[P1605_TRAMP_INSN_COUNT])
 {
-    uint64_t hw0 = (insns[14] >> 5) & 0xffffull;
-    uint64_t hw1 = (insns[15] >> 5) & 0xffffull;
-    uint64_t hw2 = (insns[16] >> 5) & 0xffffull;
-    uint64_t hw3 = (insns[17] >> 5) & 0xffffull;
+    uint64_t hw0 = (insns[16] >> 5) & 0xffffull;
+    uint64_t hw1 = (insns[17] >> 5) & 0xffffull;
+    uint64_t hw2 = (insns[18] >> 5) & 0xffffull;
+    uint64_t hw3 = (insns[19] >> 5) & 0xffffull;
     return hw0 | (hw1 << 16) | (hw2 << 32) | (hw3 << 48);
 }
 
@@ -20,6 +20,27 @@ int main(void) {
     assert(!p1605_c2_state_allowed(0x01010000u));
     assert(!p1605_c2_state_allowed(0x02010000u));
     assert(!p1605_c2_state_allowed(0x84000002u));
+
+    /* Per-BIG-core slot mapping (BIG0..BIG3 = 0x100..0x103 -> slots 0..3; LITTLE rejected) */
+    assert(p1605_big_core_slot(0x000u) == -1);
+    assert(p1605_big_core_slot(0x001u) == -1);
+    assert(p1605_big_core_slot(0x002u) == -1);
+    assert(p1605_big_core_slot(0x003u) == -1);
+    assert(p1605_big_core_slot(0x0ffu) == -1);
+    assert(p1605_big_core_slot(0x100u) == 0);
+    assert(p1605_big_core_slot(0x101u) == 1);
+    assert(p1605_big_core_slot(0x102u) == 2);
+    assert(p1605_big_core_slot(0x103u) == 3);
+    assert(p1605_big_core_slot(0x104u) == -1);
+    assert(p1605_big_slot_bit(0u) == 0x1u);
+    assert(p1605_big_slot_bit(1u) == 0x2u);
+    assert(p1605_big_slot_bit(2u) == 0x4u);
+    assert(p1605_big_slot_bit(3u) == 0x8u);
+    assert(p1605_big_slot_bit(4u) == 0x0u);
+    assert(p1605_big_slot_cpu_inform_off(0u) == 0x0870u);
+    assert(p1605_big_slot_cpu_inform_off(1u) == 0x0874u);
+    assert(p1605_big_slot_cpu_inform_off(2u) == 0x0878u);
+    assert(p1605_big_slot_cpu_inform_off(3u) == 0x087cu);
 
     /* LowResetVectorBase PA validation */
     assert(p1605_entry_pa_valid(0x8834ca000ull, 0x8834ca000ull));
@@ -38,49 +59,52 @@ int main(void) {
     assert(!p1605_tramp_pa_valid(0x8834ca000ull)); /* 36-bit > 4 GB rejected */
     assert(!p1605_tramp_pa_valid(0xd7fff004ull));  /* unaligned rejected */
 
-    /* Option A: AArch64 trampoline code generation & exact instruction verification */
+    /* P1605-v6: 21-instruction multi-core-safe AArch64 trampoline verification */
     {
         uint32_t insns[P1605_TRAMP_INSN_COUNT];
+        assert(P1605_TRAMP_INSN_COUNT == 21u);
         assert(!p1605_build_trampoline(NULL, 0x8834ca000ull));
         assert(!p1605_build_trampoline(insns, 0ull));
         assert(!p1605_build_trampoline(insns, 0x8834ca004ull));
         assert(p1605_build_trampoline(insns, 0x8834ca000ull));
-        assert(insns[0]  == 0x10000409u); /* adr x9, #0x80 */
-        assert(insns[1]  == 0xf940052au); /* ldr x10, [x9, #8] */
-        assert(insns[2]  == 0x9100054au); /* add x10, x10, #1 */
-        assert(insns[3]  == 0xf900052au); /* str x10, [x9, #8] */
-        assert(insns[4]  == 0xd538424au); /* mrs x10, CurrentEL */
-        assert(insns[5]  == 0xf900092au); /* str x10, [x9, #16] */
-        assert(insns[6]  == 0xd53800aau); /* mrs x10, MPIDR_EL1 */
-        assert(insns[7]  == 0xf9000d2au); /* str x10, [x9, #24] */
-        assert(insns[8]  == 0xd538100au); /* mrs x10, SCTLR_EL1 */
-        assert(insns[9]  == 0xf900112au); /* str x10, [x9, #32] */
-        assert(insns[10] == 0xf9001520u); /* str x0, [x9, #40] */
-        assert(insns[11] == 0xd50b7e29u); /* dc civac, x9 */
-        assert(insns[12] == 0xd5033f9fu); /* dsb sy */
-        assert(insns[13] == 0xd2800000u); /* movz x0, #0 */
-        assert(insns[14] == 0xd2940010u); /* movz x16, #0xa000 */
-        assert(insns[15] == 0xf2b06990u); /* movk x16, #0x834c, lsl #16 */
-        assert(insns[16] == 0xf2c00110u); /* movk x16, #0x0008, lsl #32 */
-        assert(insns[17] == 0xf2e00010u); /* movk x16, #0x0000, lsl #48 */
-        assert(insns[18] == 0xd61f0200u); /* br x16 */
+        assert(insns[0]  == 0xd53800abu); /* mrs  x11, MPIDR_EL1 */
+        assert(insns[1]  == 0x9240056cu); /* and  x12, x11, #3 */
+        assert(insns[2]  == 0x100003c9u); /* adr  x9, #0x78 (+0x08 -> 0x80) */
+        assert(insns[3]  == 0x8b0c1929u); /* add  x9, x9, x12, lsl #6 */
+        assert(insns[4]  == 0xf940052au); /* ldr  x10, [x9, #8] */
+        assert(insns[5]  == 0x9100054au); /* add  x10, x10, #1 */
+        assert(insns[6]  == 0xf900052au); /* str  x10, [x9, #8] */
+        assert(insns[7]  == 0xd538424au); /* mrs  x10, CurrentEL */
+        assert(insns[8]  == 0xf900092au); /* str  x10, [x9, #16] */
+        assert(insns[9]  == 0xf9000d2bu); /* str  x11, [x9, #24] */
+        assert(insns[10] == 0xd538100au); /* mrs  x10, SCTLR_EL1 */
+        assert(insns[11] == 0xf900112au); /* str  x10, [x9, #32] */
+        assert(insns[12] == 0xf9001520u); /* str  x0,  [x9, #40] */
+        assert(insns[13] == 0xd50b7e29u); /* dc   civac, x9 */
+        assert(insns[14] == 0xd5033f9fu); /* dsb  sy */
+        assert(insns[15] == 0xd2800000u); /* movz x0, #0 */
+        assert(insns[16] == 0xd2940010u); /* movz x16, #0xa000 */
+        assert(insns[17] == 0xf2b06990u); /* movk x16, #0x834c, lsl #16 */
+        assert(insns[18] == 0xf2c00110u); /* movk x16, #0x0008, lsl #32 */
+        assert(insns[19] == 0xf2e00010u); /* movk x16, #0x0000, lsl #48 */
+        assert(insns[20] == 0xd61f0200u); /* br   x16 */
         assert(decode_tramp_target(insns) == 0x8834ca000ull);
 
         assert(p1605_build_trampoline(insns, 0x123456789abc000ull));
         assert(decode_tramp_target(insns) == 0x123456789abc000ull);
     }
 
-    /* Bug 2 fix: wake-bridge & CPU_INFORM restore must preserve initial state */
-    assert(p1605_restore_bit(0x00000008u, 0x00000000u, P1605_BIG3_BIT) == 0x00000000u);
-    assert(p1605_restore_bit(0x00000018u, 0x00000000u, P1605_BIG3_BIT) == 0x00000010u);
-    assert(p1605_restore_bit(0x00000008u, 0x00000008u, P1605_BIG3_BIT) == 0x00000008u);
-    assert(p1605_restore_bit(0x00000018u, 0x00000008u, P1605_BIG3_BIT) == 0x00000018u);
-    assert(p1605_restore_bit(0xffffffffu, 0xffffffffu, P1605_BIG3_BIT) == 0xffffffffu);
-    assert(p1605_restore_bit(0xfffffff7u, 0xffffffffu, P1605_BIG3_BIT) == 0xffffffffu);
-    assert(!p1605_reg_needs_write(0xffffffffu, p1605_restore_bit(0xffffffffu, 0xffffffffu, P1605_BIG3_BIT)));
-    assert(!p1605_reg_needs_write(0xffffffffu, 0xffffffffu | P1605_BIG3_BIT));
-    assert(p1605_reg_needs_write(0x00000000u, 0x00000000u | P1605_BIG3_BIT));
-    assert(p1605_reg_needs_write(0x00000008u, p1605_restore_bit(0x00000008u, 0x00000000u, P1605_BIG3_BIT)));
+    /* Bug 2 fix: wake-bridge & CPU_INFORM restore must preserve initial state for every BIG slot */
+    for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
+        uint32_t bit = p1605_big_slot_bit(s);
+        assert(p1605_restore_bit(bit, 0x00000000u, bit) == 0x00000000u);
+        assert(p1605_restore_bit(0xf0u | bit, 0x00000000u, bit) == 0xf0u);
+        assert(p1605_restore_bit(bit, bit, bit) == bit);
+        assert(p1605_restore_bit(0xffffffffu, 0xffffffffu, bit) == 0xffffffffu);
+        assert(p1605_restore_bit(0xffffffffu ^ bit, 0xffffffffu, bit) == 0xffffffffu);
+        assert(!p1605_reg_needs_write(0xffffffffu, p1605_restore_bit(0xffffffffu, 0xffffffffu, bit)));
+        assert(p1605_reg_needs_write(0x00000000u, 0x00000000u | bit));
+    }
     assert(P1605_CPU_INFORM_C2 == 1u);
     assert(p1605_reg_needs_write(0u, P1605_CPU_INFORM_C2));
     assert(!p1605_reg_needs_write(P1605_CPU_INFORM_C2, P1605_CPU_INFORM_C2));
@@ -117,27 +141,22 @@ int main(void) {
         assert(!arm && wt == 6u && (a6 & (P1605_SUP_SAMPLE | P1605_SUP_TIMEOUT)) == (P1605_SUP_SAMPLE | P1605_SUP_TIMEOUT));
     }
 
-    /* P1605-v5: fast_wake_step natural sleep, broadcast timer, unpark, ABA safety & 3s circuit breaker */
+    /* Fast-wake step: natural sleep, broadcast timer, unpark, ABA safety & 3s circuit breaker */
     {
         struct hakios_p1605_wake_watch w = {0};
         bool arm = false;
-        /* Peaceful deep sleep while want==true and now < deadline (or EndOfAllTime): NO forced SGI */
         assert(p1605_fast_wake_step(true, true, false, true, 1u, 1000ull, ~0ULL,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
         assert(p1605_fast_wake_step(true, true, false, true, 1u, 1000ull, 2000ull,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
 
-        /* Broadcast timer fires when now >= rtcPop deadline while want==true */
         assert(p1605_fast_wake_step(true, true, false, true, 1u, 2000ull, 2000ull,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_TIMER_SGI && arm && w.active && w.seq == 1u);
-        /* Before 500ms retry: NOOP */
         assert(p1605_fast_wake_step(true, true, false, true, 1u, 2400ull, 2000ull,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && w.retries == 0u);
-        /* ABA safety: BIG3 finished seq=1 and entered seq=2 -> watch resets cleanly, no false retry/timeout! */
         assert(p1605_fast_wake_step(true, true, false, true, 2u, 6000ull, ~0ULL,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
 
-        /* Unpark wakeup when want drops to false while in_c2==true -> UNPARK_SGI, arm=false, retries, then 3s TRIP */
         assert(p1605_fast_wake_step(false, true, false, true, 2u, 10000ull, ~0ULL,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_UNPARK_SGI && !arm && w.active && w.seq == 2u);
         assert(p1605_fast_wake_step(false, true, false, true, 2u, 10500ull, ~0ULL,
@@ -149,62 +168,64 @@ int main(void) {
         assert(p1605_fast_wake_step(false, true, false, true, 2u, 13000ull, ~0ULL,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_TRIP_TIMEOUT && !arm);
 
-        /* Tripped state permanently forces arm=false and NOOP */
         assert(p1605_fast_wake_step(true, true, true, true, 2u, 20000ull, 1000ull,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && !arm && !w.active);
-
-        /* Exiting C2 clears watch cleanly */
         assert(p1605_fast_wake_step(true, true, false, false, 3u, 21000ull, ~0ULL,
             500ull, 1500ull, 3000ull, &w, &arm) == P1605_WAKE_NOOP && arm && !w.active);
     }
 
-    /* Admission strictly requires BIG3 (0x103), <4 GB tramp_entry_pa, target == low_reset_pa */
+    /* Admission strictly requires BIG0..BIG3 (0x100..0x103), cpu_id != 0, <4 GB tramp_entry_pa */
     assert(P1605_TRIAL_LIMIT == 0u);
-    /* Continuous mode (trial_limit == 0): admits cycle 0, 3, and 1000 */
-    assert(p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
+    for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
+        assert(p1605_big_c2_admit(true, 3u + s, 0x100u + s, false, true, false, 0u, 0u, 0u,
+            1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
+            0x8834cd000ull, 0x8834cd000ull));
+        assert(p1605_big_c2_admit(true, 3u + s, 0x100u + s, false, true, false, 1000u, 0u, 0u,
+            1000ull, ~0ULL, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
+            0x8834cd000ull, 0x8834cd000ull));
+    }
+    /* Reject ALL LITTLE cores (0x000..0x003), cpu 0, and out-of-range phys_id (0x104) */
+    for (uint32_t l = 0u; l < 4u; l++) {
+        assert(!p1605_big_c2_admit(true, 1u + l, l, false, true, false, 0u, 0u, 0u,
+            1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
+            0x8834cd000ull, 0x8834cd000ull));
+    }
+    assert(!p1605_big_c2_admit(true, 0u, 0x100u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 1000u, 0u, 0u,
-        1000ull, ~0ULL, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
-        0x8834cd000ull, 0x8834cd000ull));
-    /* Bounded mode (trial_limit == 3): rejects at 3 */
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 3u, 3u, 0u,
+    assert(!p1605_big_c2_admit(true, 7u, 0x104u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Reject >4 GB entry_pa directly */
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
+    /* Bounded mode, >4 GB PA, target mismatch, disarmed, tripped, !mmio_ready, irq_pending, smc_err */
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, false, true, false, 3u, 3u, 0u,
+        1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
+        0x8834cd000ull, 0x8834cd000ull));
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Reject target mismatch */
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834cb000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Disarm / done_or_tripped / !mmio_ready / irq_pending / smc_err / non-BIG3 */
-    assert(!p1605_big3_c2_admit(false, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
+    assert(!p1605_big_c2_admit(false, 6u, 0x103u, false, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, true, true, false, 0u, 0u, 0u,
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, true, true, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, false, false, 0u, 0u, 0u,
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, false, false, false, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, true, 0u, 0u, 0u,
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, false, true, true, 0u, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 1u, 0u, 1u,
-        1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
-        0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 0u, 0x103u, false, true, false, 0u, 0u, 0u,
-        1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
-        0x8834cd000ull, 0x8834cd000ull));
-    assert(!p1605_big3_c2_admit(true, 3u, 0x100u, false, true, false, 0u, 0u, 0u,
+    assert(!p1605_big_c2_admit(true, 6u, 0x103u, false, true, false, 1u, 0u, 1u,
         1000ull, 130000ull, 120000ull, 0xd7fff000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
 
     /* Exact Exynos 9810 register constants */
     assert(P1605_TRAMP_FALLBACK_PA == 0xd7fff000u && P1605_TRAMP_DATA_OFF == 0x80u);
-    assert(P1605_PMU_BASE_PA == 0x14060000u && P1605_CPU_INFORM_BIG3_OFF == 0x087cu);
+    assert(P1605_TRAMP_SLOT_STRIDE == 0x40u && P1605_BIG_CORES == 4u);
+    assert(P1605_PMU_BASE_PA == 0x14060000u && P1605_CPU_INFORM_BIG0_OFF == 0x0870u && P1605_CPU_INFORM_BIG3_OFF == 0x087cu);
     assert(P1605_PMU_EVT_PAGE_PA == 0x14067000u && P1605_PMU_EVT_GRP2_OFF == 0x0f08u);
     assert(P1605_INTR_BID_PA == 0x14070000u && P1605_GRP1_ENABLE_OFF == 0x0100u && P1605_GRP2_ENABLE_OFF == 0x0200u);
     assert(P1605_GICD_PA == 0x10101000u && P1605_GICC_PA == 0x10102000u);

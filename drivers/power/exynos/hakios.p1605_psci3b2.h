@@ -4,34 +4,42 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* P1605 Phase 3B-2 (Step 1 / v5): Continuous BIG3-only C2 core powerdown
- * stress test with automatic circuit breaker and real IRQ/timer/unpark wakeup.
+/* P1605 Phase 3B-2 (Step 2 / v6): All 4 BIG cores (BIG0..BIG3, MPIDR 0x100..0x103)
+ * continuous core-only C2 powerdown (0x00010000) + per-core wake-bridge/GICv2
+ * restore + per-core <4 GB trampoline telemetry + global circuit breaker.
  *
- * Verified silicon facts from CI #46 & CI #47 (putty_Ci47.log):
- * - CPU_INFORM_C2 (1) at 0x1406087c + core13_off/on physically powers BIG3 OFF
- *   (CLUSTER1_CPU3_STATUS = 0x880000) and back ON (0x100f0f).
- * - <4 GB trampoline page (0xd7fff000, src=2) + movz x0, #0 (sanitizing
- *   Samsung EL3's non-zero x0=0xbffff024 at EL1) passed 3/3 warm-reset resumes
- *   (mask=0xfe, last=7, fault=0, BIG3 back on cpus 0x78 in 4/4 render windows).
+ * Verified silicon facts from CI #46/#47/#48 (putty-Ci48.log):
+ * - 48/48 continuous BIG3 C2 cycles passed with 0 errors, 0 timeouts, 0 retries,
+ *   229/229 PMU samples at 0x880000 (229.3 s C2 residency, max 65.5 s single
+ *   sleep), and BIG3 active in 46/49 post-C2 multi-frame render windows.
+ * - Samsung Exynos 9810 register map verified from stock kernel
+ *   (flexpmu_cal_cpu_exynos9810.h & flexpmu_cal_powermode_exynos9810.h):
+ *   - BIG0..BIG3 (MPIDR 0x100..0x103, slot 0..3):
+ *     - CPU_INFORM[4..7]: 0x14060000 + 0x0870 + 4*slot (0x0870..0x087c), C2 = 1
+ *     - GRP2_INTR_BID_ENABLE (0x14070200), GRP1/2_UPEND/CLEAR, PMU_EVT_GRP2
+ *       (0x14067f08): bit (1u << slot) for slot 0..3 (bits 4..7 are LITTLE, untouched)
  *
- * P1605-v5 (Step 1) changes:
- * - Remove the 3-trial cap on BIG3 (P1605_TRIAL_LIMIT = 0 -> continuous mode)
- *   while keeping all hard safety invariants (BIG3 0x103 only, C2 0x00010000
- *   only, never LITTLE, never cpu 0, never cluster powerdown, never CPU_OFF).
- * - Replace 1-second forced SGI nudging with natural sleep + fast 20-40 ms
- *   software broadcast-timer (for BIG3's local rtcPop when VTIMER is powered
- *   off) + unpark wakeup + 3 s wake-watchdog circuit breaker (tripped=1,
- *   done=1 permanently on any smc_err != 0 or 3 s wakeup timeout).
- * - Save and bit-exact restore BIG3 banked GIC-400 state (IPRIORITYR0..7,
- *   ISENABLER0, GICC_PMR, GICC_BPR) on every warm-reset resume. */
+ * Hard safety invariants:
+ * - Target strictly BIG0..BIG3 (phys_id 0x100..0x103, logical cpu_id != 0):
+ *   NEVER cpu 0, NEVER LITTLE A55 (0x000..0x003).
+ * - Whitelist ONLY core-level C2 (0x00010000u) + CPU_INFORM_C2 (1). NEVER
+ *   cluster powerdown (CPD = 2 / 0x01010000 / MAILBOX_APM2AP bit 24), NEVER
+ *   system suspend, NEVER CPU_OFF (sleep_cores=1 stays permanently blocked).
+ * - Atomic spinlock protects shared GRP2_INTR_BID_ENABLE / PMU_EVT_GRP2 RMW
+ *   across all 4 BIG cores; per-core state & trampoline telemetry occupy
+ *   separate 64-byte cache lines (zero false sharing, zero MMU-off races).
+ * - Global circuit breaker trips permanently (tripped=1, done=1, armed=0) on
+ *   ANY smc_err != 0 or 3 s wakeup timeout on ANY BIG core. */
 #define P1605_TRAMP_MAGIC 0x503136303554524DULL /* "P1605TRM" */
 
 enum {
+    P1605_TARGET_BIG0_PHYS = 0x100u,
     P1605_TARGET_BIG3_PHYS = 0x103u,
+    P1605_BIG_CORES = 4u,
     P1605_PSCI_CPU_SUSPEND64 = 0xc4000001u,
     P1605_PSCI_AFFINITY_INFO64 = 0xc4000004u,
     P1605_STATE_CORE_C2 = 0x00010000u,
-    P1605_TRIAL_LIMIT = 0u, /* 0 = continuous BIG3 stress mode with circuit breaker */
+    P1605_TRIAL_LIMIT = 0u, /* 0 = continuous BIG0..3 C2 mode with circuit breaker */
     P1605_MIN_IDLE_MS = 5u,
     P1605_BIG3_BIT = (1u << 3),
     P1605_CPU_INFORM_C2 = 1u,
@@ -43,13 +51,16 @@ enum {
     P1605_STRESS_LOG_PERIOD_S = 30u,
 
     /* <4 GB trampoline page layout & verified unused low-RAM fallback
-     * (top 4 KB of unused 4 MB tail above DPU_POOL0's 12 MB slot, < 0xE0000000) */
+     * +0x00..+0x53: 21-instruction AArch64 trampoline (84 bytes)
+     * +0x80..+0x17f: 4 x 64-byte per-BIG-core telemetry blocks (slot 0..3) */
     P1605_TRAMP_FALLBACK_PA = 0xD7FFF000u,
     P1605_TRAMP_DATA_OFF = 0x80u,
-    P1605_TRAMP_INSN_COUNT = 19u,
+    P1605_TRAMP_SLOT_STRIDE = 0x40u,
+    P1605_TRAMP_INSN_COUNT = 21u,
 
     /* Exynos 9810 PMU / INTR_BID MMIO */
     P1605_PMU_BASE_PA = 0x14060000u,
+    P1605_CPU_INFORM_BIG0_OFF = 0x0870u,
     P1605_CPU_INFORM_BIG3_OFF = 0x087cu,
     P1605_PMU_EVT_PAGE_PA = 0x14067000u,
     P1605_PMU_EVT_GRP2_OFF = 0x0f08u,
@@ -92,7 +103,7 @@ enum {
     P1605_WAKE_RETRY_SGI = (1u << 2),
     P1605_WAKE_TRIP_TIMEOUT = (1u << 3),
 
-    /* Warm-reset resume diagnostic stages (read/mark only) */
+    /* Warm-reset resume diagnostic stages (read/mark only, BIG3) */
     P1605_STAGE_RESET_VEC = 1u,
     P1605_STAGE_RESUME_IDLE = 2u,
     P1605_STAGE_POST_MMU = 3u,
@@ -102,11 +113,11 @@ enum {
     P1605_STAGE_IDLE_EXIT_DONE = 7u
 };
 
-/* 64-byte telemetry block at tramp_pa + P1605_TRAMP_DATA_OFF (+0x80).
- * Offsets are fixed to match the AArch64 trampoline instructions. */
+/* 64-byte per-core telemetry block at tramp_pa + 0x80 + slot * 0x40 (slot 0..3).
+ * Offsets are fixed to match the 21-instruction AArch64 trampoline. */
 struct hakios_p1605_tramp_data {
     uint64_t magic;      /* +0x00: P1605_TRAMP_MAGIC */
-    uint64_t hits;       /* +0x08: incremented by trampoline on BIG3 entry */
+    uint64_t hits;       /* +0x08: incremented by trampoline on core's entry */
     uint64_t current_el; /* +0x10: MRS CurrentEL (0x4=EL1, 0x8=EL2) */
     uint64_t mpidr;      /* +0x18: MRS MPIDR_EL1 */
     uint64_t sctlr;      /* +0x20: MRS SCTLR_EL1 */
@@ -124,18 +135,18 @@ _Static_assert(__builtin_offsetof(struct hakios_p1605_tramp_data, sctlr) == 32u,
 _Static_assert(__builtin_offsetof(struct hakios_p1605_tramp_data, x0_in) == 40u, "x0_in offset");
 
 /* Cache-line aligned resume-path stage trace written by BIG3 (MMU off & on)
- * ONLY while armed == 1 during a P1605 C2 trial. Offsets are fixed for start.s. */
+ * ONLY while armed == 1 during a P1605 C2 cycle. Offsets are fixed for start.s. */
 struct hakios_p1605_resume_trace {
-    uint32_t armed;        /* +0x00: 1 while BIG3 C2 trial is active (kept 1 on timeout) */
-    uint32_t stage_mask;   /* +0x04: bitmask of reached resume stages (bits 1..7) */
-    uint32_t last_stage;   /* +0x08: highest/latest stage reached (0..7) */
-    uint32_t reset_hits;   /* +0x0c: count of LowResetVectorBase entries for 0x103 */
-    uint64_t mpidr;        /* +0x10: MPIDR_EL1 observed at reset_vector */
-    uint64_t x21_pa;       /* +0x18: cpu_data PA matched in start.s */
-    uint64_t handler_pa;   /* +0x20: cpu_reset_handler loaded in start.s */
-    uint64_t sctlr_post;   /* +0x28: SCTLR_EL1 observed after MMU on (arm_init_tramp) */
-    uint64_t sp_el1_entry; /* +0x30: SP observed at arm_init_idle_cpu entry */
-    uint64_t reserved;     /* +0x38: pad to 64 bytes (1 cache line) */
+    uint32_t armed;        /* +0x00 */
+    uint32_t stage_mask;   /* +0x04 */
+    uint32_t last_stage;   /* +0x08 */
+    uint32_t reset_hits;   /* +0x0c */
+    uint64_t mpidr;        /* +0x10 */
+    uint64_t x21_pa;       /* +0x18 */
+    uint64_t handler_pa;   /* +0x20 */
+    uint64_t sctlr_post;   /* +0x28 */
+    uint64_t sp_el1_entry; /* +0x30 */
+    uint64_t reserved;     /* +0x38 */
 } __attribute__((aligned(64)));
 
 _Static_assert(sizeof(struct hakios_p1605_resume_trace) == 64u, "p1605 resume trace must be 1 cache line");
@@ -157,21 +168,14 @@ struct hakios_p1605_wake_watch {
     uint64_t req_ticks;
 };
 
-struct hakios_p1605_3b2_state {
-    uint32_t armed;
-    uint32_t done;
-    uint32_t tripped;
+/* Per-BIG-core isolated state (64-byte cache-line aligned to prevent false
+ * sharing and cross-core CleanPoC_DcacheRegion clobbering). */
+struct hakios_p1605_core_state {
     uint32_t in_c2;
     uint32_t wake_bridge_active;
-    uint32_t mmio_ready;
-    uint32_t mmio_err;
-    uint32_t tramp_src;
-    uint32_t tramp_err;
-    uint32_t meta_logged;
-    uint32_t logged;
     uint32_t timed_out;
-    uint32_t big3_cpu;
-    uint32_t big3_phys;
+    uint32_t cpu_id;
+    uint32_t phys_id;
     uint32_t reset_match;
     uint32_t attempts;
     uint32_t resume_reset_ok;
@@ -186,71 +190,97 @@ struct hakios_p1605_3b2_state {
     uint32_t wake_timer_sgi;
     uint32_t wake_unpark_sgi;
     uint32_t wake_retry_sgi;
+    uint32_t want_dropped_in_c2;
     uint32_t pmu_samples;
     uint32_t pmu_off_samples;
-    uint32_t wait_ticks;
-    uint32_t c2_sampled;
-    uint32_t want_dropped_in_c2;
-    uint32_t bid_en_before;
-    uint32_t bid_en_after;
-    uint32_t pmu_evt_before;
-    uint32_t pmu_evt_after;
     uint32_t cpu_inform_before;
     uint32_t cpu_inform_after;
-    uint32_t cpu_inform_t1;
     uint32_t cpu_inform_t6;
     uint32_t pmu_cfg_before;
-    uint32_t pmu_cfg_t1;
-    uint32_t pmu_cfg_t6;
+    uint32_t pmu_cfg_last;
     uint32_t pmu_stat_before;
-    uint32_t pmu_stat_in_c2;
-    uint32_t pmu_stat_t3;
+    uint32_t pmu_stat_last;
     uint32_t pmu_stat_t6;
-    uint32_t pmu_noncpu_in_c2;
     uint32_t pmu_stat_after;
-    uint32_t bid_g1en_t1;
-    uint32_t bid_g1en_t6;
-    uint32_t bid_g2en_t1;
-    uint32_t bid_g2en_t6;
-    uint32_t bid_g1up_pre;
-    uint32_t bid_g1up_post;
-    uint32_t bid_g1up_t3;
-    uint32_t bid_g1up_t6;
-    uint32_t bid_g2up_pre;
-    uint32_t bid_g2up_post;
-    uint32_t bid_g2up_t3;
-    uint32_t bid_g2up_t6;
-    uint32_t pmu_evt_t1;
-    uint32_t big3_gic_saved;
-    uint32_t big3_gic_target;
-    uint32_t big3_gic_isen0;
-    uint32_t big3_gic_spendsgi0;
-    uint32_t big3_gicc_ctlr;
-    uint32_t big3_gicc_pmr;
-    uint32_t big3_gicc_bpr;
-    uint32_t big3_gic_iprio[8];
+    uint32_t gic_saved;
+    uint32_t gic_target;
     uint32_t gic_drv_target;
-    int64_t aff_in_c2;
-    uint64_t min_ticks;
-    uint64_t wake_retry1_ticks;
-    uint64_t wake_retry2_ticks;
-    uint64_t wake_timeout_ticks;
+    uint32_t gic_isen0;
+    uint32_t gic_spendsgi0;
+    uint32_t gicc_ctlr;
+    uint32_t gicc_pmr;
+    uint32_t gicc_bpr;
+    uint32_t gic_iprio[8];
+    int64_t aff_on_trip;
     uint64_t c2_deadline;
-    uint64_t entry_pa;        /* <4 GB trampoline PA passed to PSCI_CPU_SUSPEND64 */
-    uint64_t tramp_target_pa; /* 64-bit LowResetVectorBase PA branched to by trampoline */
-    uint64_t resume_idle_pa;
-    uint64_t reset_handler;
     uint64_t c2_enter_ticks;
     uint64_t c2_dur_min;
     uint64_t c2_dur_sum;
     uint64_t c2_dur_max;
+    uint64_t reset_handler;
+} __attribute__((aligned(64)));
+
+_Static_assert((sizeof(struct hakios_p1605_core_state) % 64u) == 0u,
+    "per-core state must be a multiple of 64-byte cache line");
+
+struct hakios_p1605_3b2_state {
+    uint32_t armed;
+    uint32_t done;
+    uint32_t tripped;
+    uint32_t trip_slot;
+    volatile uint32_t bridge_lock;
+    uint32_t mmio_ready;
+    uint32_t mmio_err;
+    uint32_t tramp_src;
+    uint32_t tramp_err;
+    uint32_t meta_logged;
+    uint32_t logged;
+    uint32_t bid_en_before;
+    uint32_t bid_en_after;
+    uint32_t pmu_evt_before;
+    uint32_t pmu_evt_after;
+    uint32_t bid_g1en_t6;
+    uint32_t bid_g2en_t6;
+    uint32_t bid_g1up_t6;
+    uint32_t bid_g2up_t6;
+    uint32_t pmu_noncpu_last;
+    uint32_t pmu_all4_samples;
+    uint32_t pmu_all4_off_samples;
+    uint64_t min_ticks;
+    uint64_t wake_retry1_ticks;
+    uint64_t wake_retry2_ticks;
+    uint64_t wake_timeout_ticks;
+    uint64_t entry_pa;        /* <4 GB trampoline PA passed to PSCI_CPU_SUSPEND64 */
+    uint64_t tramp_target_pa; /* 64-bit LowResetVectorBase PA branched to by trampoline */
+    uint64_t resume_idle_pa;
     uintptr_t tramp_va;
     uintptr_t pmu_base_va;
     uintptr_t pmu_evt_va;
     uintptr_t intr_bid_va;
     uintptr_t gicd_va;
     uintptr_t gicc_va;
+    struct hakios_p1605_core_state cores[P1605_BIG_CORES];
 };
+
+static inline int
+p1605_big_core_slot(uint32_t phys_id)
+{
+    if (phys_id < P1605_TARGET_BIG0_PHYS || phys_id > P1605_TARGET_BIG3_PHYS)
+        return -1;
+    return (int)(phys_id - P1605_TARGET_BIG0_PHYS);
+}
+
+static inline uint32_t
+p1605_big_slot_bit(uint32_t slot)
+{
+    return (slot < P1605_BIG_CORES) ? (1u << slot) : 0u;
+}
+
+static inline uint32_t
+p1605_big_slot_cpu_inform_off(uint32_t slot)
+{
+    return P1605_CPU_INFORM_BIG0_OFF + (slot * 4u);
+}
 
 static inline bool
 p1605_c2_state_allowed(uint32_t state)
@@ -277,9 +307,10 @@ p1605_tramp_pa_valid(uint64_t tramp_pa)
     return (tramp_pa & 0xfffu) == 0ull;
 }
 
-/* Emit exact 19-instruction AArch64 <4 GB trampoline at page+0x00 that logs
- * hits/CurrentEL/MPIDR_EL1/SCTLR_EL1/x0 to page+0x80, flushes cache line to
- * PoC, sets x0=0, and branches to 64-bit target_pa (LowResetVectorBase_pa). */
+/* Emit exact 21-instruction multi-core-safe AArch64 <4 GB trampoline at
+ * page+0x00. Each BIG core (slot = MPIDR_EL1 & 3) writes ONLY to its private
+ * 64-byte cache line at page + 0x80 + slot * 0x40, flushes it to PoC, sets
+ * x0=0 (sanitizing EL3's non-zero x0), and branches to 64-bit target_pa. */
 static inline bool
 p1605_build_trampoline(uint32_t out[P1605_TRAMP_INSN_COUNT], uint64_t target_pa)
 {
@@ -289,31 +320,32 @@ p1605_build_trampoline(uint32_t out[P1605_TRAMP_INSN_COUNT], uint64_t target_pa)
     uint32_t hw1 = (uint32_t)((target_pa >> 16) & 0xffffu);
     uint32_t hw2 = (uint32_t)((target_pa >> 32) & 0xffffu);
     uint32_t hw3 = (uint32_t)((target_pa >> 48) & 0xffffu);
-    out[0]  = 0x10000409u; /* adr  x9, #0x80              */
-    out[1]  = 0xf940052au; /* ldr  x10, [x9, #8]  (hits)  */
-    out[2]  = 0x9100054au; /* add  x10, x10, #1           */
-    out[3]  = 0xf900052au; /* str  x10, [x9, #8]          */
-    out[4]  = 0xd538424au; /* mrs  x10, CurrentEL         */
-    out[5]  = 0xf900092au; /* str  x10, [x9, #16]         */
-    out[6]  = 0xd53800aau; /* mrs  x10, MPIDR_EL1         */
-    out[7]  = 0xf9000d2au; /* str  x10, [x9, #24]         */
-    out[8]  = 0xd538100au; /* mrs  x10, SCTLR_EL1         */
-    out[9]  = 0xf900112au; /* str  x10, [x9, #32]         */
-    out[10] = 0xf9001520u; /* str  x0,  [x9, #40]         */
-    out[11] = 0xd50b7e29u; /* dc   civac, x9              */
-    out[12] = 0xd5033f9fu; /* dsb  sy                     */
-    out[13] = 0xd2800000u; /* movz x0, #0                 */
-    out[14] = 0xd2800010u | (0u << 21) | (hw0 << 5); /* movz x16, hw0, lsl #0  */
-    out[15] = 0xf2800010u | (1u << 21) | (hw1 << 5); /* movk x16, hw1, lsl #16 */
-    out[16] = 0xf2800010u | (2u << 21) | (hw2 << 5); /* movk x16, hw2, lsl #32 */
-    out[17] = 0xf2800010u | (3u << 21) | (hw3 << 5); /* movk x16, hw3, lsl #48 */
-    out[18] = 0xd61f0200u; /* br   x16                    */
+    out[0]  = 0xd53800abu; /* mrs  x11, MPIDR_EL1                   */
+    out[1]  = 0x9240056cu; /* and  x12, x11, #3       (slot 0..3)   */
+    out[2]  = 0x100003c9u; /* adr  x9,  #0x78         (+0x08->0x80) */
+    out[3]  = 0x8b0c1929u; /* add  x9,  x9, x12, lsl #6 (+slot*64)  */
+    out[4]  = 0xf940052au; /* ldr  x10, [x9, #8]      (hits)        */
+    out[5]  = 0x9100054au; /* add  x10, x10, #1                     */
+    out[6]  = 0xf900052au; /* str  x10, [x9, #8]                    */
+    out[7]  = 0xd538424au; /* mrs  x10, CurrentEL                   */
+    out[8]  = 0xf900092au; /* str  x10, [x9, #16]                   */
+    out[9]  = 0xf9000d2bu; /* str  x11, [x9, #24]     (MPIDR_EL1)   */
+    out[10] = 0xd538100au; /* mrs  x10, SCTLR_EL1                   */
+    out[11] = 0xf900112au; /* str  x10, [x9, #32]                   */
+    out[12] = 0xf9001520u; /* str  x0,  [x9, #40]     (x0_in)       */
+    out[13] = 0xd50b7e29u; /* dc   civac, x9                        */
+    out[14] = 0xd5033f9fu; /* dsb  sy                               */
+    out[15] = 0xd2800000u; /* movz x0, #0                           */
+    out[16] = 0xd2800010u | (0u << 21) | (hw0 << 5); /* movz x16, hw0, lsl #0  */
+    out[17] = 0xf2800010u | (1u << 21) | (hw1 << 5); /* movk x16, hw1, lsl #16 */
+    out[18] = 0xf2800010u | (2u << 21) | (hw2 << 5); /* movk x16, hw2, lsl #32 */
+    out[19] = 0xf2800010u | (3u << 21) | (hw3 << 5); /* movk x16, hw3, lsl #48 */
+    out[20] = 0xd61f0200u; /* br   x16                              */
     return true;
 }
 
 /* Restore ONLY `bit_mask` to the value saved in `initial_reg`, leaving all
- * other bits of `current_reg` intact. Never unconditionally clear a bit that
- * was originally 1 (e.g., pmu_evt0 = 0xffffffff). */
+ * other bits of `current_reg` intact. */
 static inline uint32_t
 p1605_restore_bit(uint32_t current_reg, uint32_t initial_reg, uint32_t bit_mask)
 {
@@ -326,7 +358,6 @@ p1605_reg_needs_write(uint32_t current_reg, uint32_t target_reg)
     return current_reg != target_reg;
 }
 
-/* Keep resume trace armed on timeout so late resume or late fault remains observable. */
 static inline bool
 p1605_should_disarm_trace(bool timed_out)
 {
@@ -350,13 +381,7 @@ p1605_late_trace_changed(uint32_t prev_mask, uint32_t cur_mask,
 }
 
 /* Pure fast-loop broadcast-timer + unpark wakeup + 3 s wake-watchdog step
- * for P1605-v5 continuous BIG3 stress mode.
- * - While want == true and now < deadline (or deadline == ~0ULL): sends NO SGI
- *   so BIG3 stays genuinely powered OFF until a real XNU SGI/IPI, local rtcPop
- *   expiry, or touch/unpark arrives.
- * - ABA-safe via monotonic `cur_seq`: a new sleep resets any prior watch cleanly.
- * - If BIG3 stays in_c2 with the same `cur_seq` after a wakeup SGI, retries at
- *   500 ms and 1500 ms, then trips the permanent circuit breaker at 3000 ms. */
+ * (instantiated independently per BIG core slot 0..3). */
 static inline uint32_t
 p1605_fast_wake_step(bool want, bool mmio_ready, bool tripped,
     bool in_c2, uint32_t cur_seq, uint64_t now, uint64_t deadline,
@@ -456,8 +481,10 @@ p1605_supervisor_step(bool want, bool mmio_ready, bool in_c2,
     return act;
 }
 
+/* Strictly admit ONLY BIG0..BIG3 (MPIDR 0x100..0x103, cpu_id 1..7, never cpu 0,
+ * never LITTLE 0x000..0x003), with <4 GB trampoline PA and verified reset_handler. */
 static inline bool
-p1605_big3_c2_admit(bool armed, uint32_t cpu_id, uint32_t phys_id,
+p1605_big_c2_admit(bool armed, uint32_t cpu_id, uint32_t phys_id,
     bool done_or_tripped, bool mmio_ready, bool irq_pending,
     uint32_t attempts, uint32_t trial_limit, uint32_t smc_err,
     uint64_t now, uint64_t deadline, uint64_t min_ticks,
@@ -468,7 +495,7 @@ p1605_big3_c2_admit(bool armed, uint32_t cpu_id, uint32_t phys_id,
         return false;
     if ((trial_limit != 0u && attempts >= trial_limit) || smc_err != 0u)
         return false;
-    if (cpu_id == 0u || cpu_id >= 8u || phys_id != P1605_TARGET_BIG3_PHYS)
+    if (cpu_id == 0u || cpu_id >= 8u || p1605_big_core_slot(phys_id) < 0)
         return false;
     if (min_ticks == 0ull || deadline <= now || (deadline - now) < min_ticks)
         return false;
