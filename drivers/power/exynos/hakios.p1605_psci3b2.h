@@ -1,22 +1,23 @@
 #ifndef HAKIOS_P1605_PSCI3B2_H
 #define HAKIOS_P1605_PSCI3B2_H
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* P1605 Phase 3B-2: Strictly bounded C2 core powerdown (0x00010000) + warm-reset
  * resume verification on single BIG3 core (MPIDR 0x103, cpu_id != 0).
  *
- * Verified silicon facts from CI #41/#42 and Samsung Exynos 9810 stock kernel:
- * - Samsung Exynos 9810 EL3 ignores PSCI StateType bit 16 (@type: not used);
- *   every PSCI_CPU_SUSPEND64 is a hardware powerdown requiring entry_point =
- *   LowResetVectorBase_pa (0x8834ca000, verified reset_match=1 on CI #42).
- * - Exynos 9810 PMU/APM requires Samsung's 3-register wake-bridge sequence
- *   (flexpmu_cal_cpu_exynos9810.h core13_off / core13_on, bit 3):
- *     GRP2_INTR_BID_ENABLE (0x14070200), GRP1/2_INTR_BID_CLEAR (0x1407010c/20c),
- *     PMU_EVENT_INTERRUPT_ENABLE_GRP2 (0x14067f08).
+ * Verified silicon facts & discipline:
+ * - Samsung Exynos 9810 EL3 ignores PSCI StateType bit 16; PSCI_CPU_SUSPEND64
+ *   requires entry_point = LowResetVectorBase_pa (0x8834ca000, verified on CI #42).
  * - Exynos 9810 uses GICv2 (GIC-400, MMIO GICD 0x10101000 / GICC 0x10102000),
  *   NOT GICv3 ICC_*_EL1 system registers. On warm-reset resume in
  *   cpu_idle_exit(TRUE), restore banked GICD_ISENABLER0 + GICC_* MMIO.
+ * - Wake-bridge cleanup MUST restore each register's saved initial bit state
+ *   (bid_en_before / pmu_evt_before) rather than unconditionally clearing bit 3.
+ * - Supervisor MUST continue monitoring, nudging, and enforcing timeout while
+ *   in_c2 == 1 even if entry preconditions (`want`) drop to false.
+ * - No unverified MMIO writes (e.g. CPU_INFORM 0x1406087c is read-only observed).
  *
  * Hard safety invariants:
  * - Target strictly BIG3 (phys_id == 0x103, logical cpu_id != 0): never core 0,
@@ -24,7 +25,7 @@
  * - Whitelist ONLY core C2 powerdown (0x00010000u). Never cluster/system
  *   powerdown, never CPU_OFF (sleep_cores=1 stays permanently blocked).
  * - Require page-aligned non-zero entry_pa == low_reset_pa and mmio_ready == 1.
- * - Bounded to 3 trials total, supervised by LITTLE governor with 6s timeout. */
+ * - Bounded to 3 trials total, supervised by LITTLE governor with 6-tick timeout. */
 enum {
     P1605_TARGET_BIG3_PHYS = 0x103u,
     P1605_PSCI_CPU_SUSPEND64 = 0xc4000001u,
@@ -35,6 +36,8 @@ enum {
     P1605_BIG3_BIT = (1u << 3),
 
     /* Exynos 9810 PMU / INTR_BID MMIO */
+    P1605_PMU_BASE_PA = 0x14060000u,
+    P1605_CPU_INFORM_BIG3_OFF = 0x087cu, /* read-only observation only */
     P1605_PMU_EVT_PAGE_PA = 0x14067000u,
     P1605_PMU_EVT_GRP2_OFF = 0x0f08u,
     P1605_INTR_BID_PA = 0x14070000u,
@@ -57,13 +60,56 @@ enum {
     P1605_GIC_SGI_SIGNAL = 0u,
     P1605_GIC_SGI_STOP = 1u,
     P1605_GIC_INTID_VTIMER = 27u,
-    P1605_GIC_PRIORITY_DEF = 0xa0u
+    P1605_GIC_PRIORITY_DEF = 0xa0u,
+
+    /* Supervisor action bitmask returned by p1605_supervisor_step() */
+    P1605_SUP_NOOP = 0u,
+    P1605_SUP_SAMPLE = (1u << 0),
+    P1605_SUP_SEND_SGI = (1u << 1),
+    P1605_SUP_TIMEOUT = (1u << 2),
+    P1605_SUP_DISARM_IDLE_LIMIT = (1u << 3),
+
+    /* Warm-reset resume diagnostic stages (read/mark only) */
+    P1605_STAGE_RESET_VEC = 1u,
+    P1605_STAGE_RESUME_IDLE = 2u,
+    P1605_STAGE_POST_MMU = 3u,
+    P1605_STAGE_ARM_INIT_IDLE = 4u,
+    P1605_STAGE_PRE_IDLE_EXIT = 5u,
+    P1605_STAGE_IDLE_EXIT_ENTRY = 6u,
+    P1605_STAGE_IDLE_EXIT_DONE = 7u
 };
+
+/* Cache-line aligned resume-path stage trace written by BIG3 (MMU off & on)
+ * ONLY while armed == 1 during a P1605 C2 trial. Offsets are fixed for start.s. */
+struct hakios_p1605_resume_trace {
+    uint32_t armed;        /* +0x00: 1 only while BIG3 C2 trial is active */
+    uint32_t stage_mask;   /* +0x04: bitmask of reached resume stages (bits 1..7) */
+    uint32_t last_stage;   /* +0x08: highest/latest stage reached (0..7) */
+    uint32_t reset_hits;   /* +0x0c: count of LowResetVectorBase entries for 0x103 */
+    uint64_t mpidr;        /* +0x10: MPIDR_EL1 observed at reset_vector */
+    uint64_t x21_pa;       /* +0x18: cpu_data PA matched in start.s */
+    uint64_t handler_pa;   /* +0x20: cpu_reset_handler loaded in start.s */
+    uint64_t sctlr_post;   /* +0x28: SCTLR_EL1 observed after MMU on (arm_init_tramp) */
+    uint64_t sp_el1_entry; /* +0x30: SP observed at arm_init_idle_cpu entry */
+    uint64_t reserved;     /* +0x38: pad to 64 bytes (1 cache line) */
+} __attribute__((aligned(64)));
+
+_Static_assert(sizeof(struct hakios_p1605_resume_trace) == 64u, "p1605 resume trace must be 1 cache line");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, armed) == 0u, "armed offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, stage_mask) == 4u, "stage_mask offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, last_stage) == 8u, "last_stage offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, reset_hits) == 12u, "reset_hits offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, mpidr) == 16u, "mpidr offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, x21_pa) == 24u, "x21_pa offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, handler_pa) == 32u, "handler_pa offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, sctlr_post) == 40u, "sctlr_post offset");
+_Static_assert(__builtin_offsetof(struct hakios_p1605_resume_trace, sp_el1_entry) == 48u, "sp_el1_entry offset");
 
 struct hakios_p1605_3b2_state {
     uint32_t armed;
     uint32_t done;
     uint32_t in_c2;
+    uint32_t wake_bridge_active;
     uint32_t mmio_ready;
     uint32_t mmio_err;
     uint32_t logged;
@@ -74,16 +120,24 @@ struct hakios_p1605_3b2_state {
     uint32_t attempts;
     uint32_t resume_reset_ok;
     uint32_t resume_inline_ok;
+    uint32_t late_reset_ok;
     uint32_t smc_err;
+    uint32_t rc_valid;
     int32_t last_rc;
     uint32_t sgi_sent;
     uint32_t wait_ticks;
     uint32_t c2_sampled;
+    uint32_t want_dropped_in_c2;
     uint32_t bid_en_before;
+    uint32_t bid_en_after;
     uint32_t pmu_evt_before;
+    uint32_t pmu_evt_after;
+    uint32_t cpu_inform_before;
     uint32_t pmu_cfg_before;
     uint32_t pmu_stat_before;
     uint32_t pmu_stat_in_c2;
+    uint32_t pmu_stat_t3;
+    uint32_t pmu_stat_t6;
     uint32_t pmu_noncpu_in_c2;
     uint32_t pmu_stat_after;
     int64_t aff_in_c2;
@@ -115,6 +169,63 @@ p1605_entry_pa_valid(uint64_t entry_pa, uint64_t expected_low_reset_pa)
     if ((entry_pa & 0xfffu) != 0ull)
         return false;
     return entry_pa == expected_low_reset_pa;
+}
+
+/* Restore ONLY `bit_mask` to the value saved in `initial_reg`, leaving all
+ * other bits of `current_reg` intact. Never unconditionally clear a bit that
+ * was originally 1 (e.g., pmu_evt0 = 0xffffffff). */
+static inline uint32_t
+p1605_restore_bit(uint32_t current_reg, uint32_t initial_reg, uint32_t bit_mask)
+{
+    return (current_reg & ~bit_mask) | (initial_reg & bit_mask);
+}
+
+static inline bool
+p1605_reg_needs_write(uint32_t current_reg, uint32_t target_reg)
+{
+    return current_reg != target_reg;
+}
+
+/* Pure supervisor step function shared by kernel and offline unit tests.
+ * Invariant: once in_c2 == true, supervision MUST continue (sampling, SGI
+ * nudging, and 6-tick timeout enforcement) even if `want` becomes false. */
+static inline uint32_t
+p1605_supervisor_step(bool want, bool mmio_ready, bool in_c2,
+    uint32_t *wait_ticks, bool *arm_out)
+{
+    if (arm_out)
+        *arm_out = (want && mmio_ready && !in_c2);
+
+    if (!mmio_ready || wait_ticks == NULL)
+        return P1605_SUP_NOOP;
+
+    if (in_c2) {
+        uint32_t wt = ++(*wait_ticks);
+        uint32_t act = P1605_SUP_NOOP;
+        if (wt == 1u) {
+            act |= P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI;
+        } else if (wt == 2u && !want) {
+            act |= P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI;
+        } else if (wt == 3u) {
+            act |= P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI;
+        } else if (wt >= 6u) {
+            act |= P1605_SUP_SAMPLE | P1605_SUP_TIMEOUT;
+        }
+        return act;
+    }
+
+    if (!want) {
+        *wait_ticks = 0u;
+        return P1605_SUP_NOOP;
+    }
+
+    uint32_t wt = ++(*wait_ticks);
+    uint32_t act = P1605_SUP_NOOP;
+    if (wt == 2u || wt == 5u || wt == 8u)
+        act |= P1605_SUP_SEND_SGI;
+    if (wt >= 12u)
+        act |= P1605_SUP_DISARM_IDLE_LIMIT;
+    return act;
 }
 
 static inline bool

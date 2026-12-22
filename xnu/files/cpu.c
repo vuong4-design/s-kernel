@@ -111,15 +111,51 @@ volatile uint64_t hakios_p124_wfi_bounds[4];
 #include "hakios_p1588_impl.h"
 #include <arm64/hakios.p1605_psci3b2.h>
 struct hakios_p1605_3b2_state hakios_p1605_3b2;
+struct hakios_p1605_resume_trace hakios_p1605_resume_trace = {0};
 extern unsigned int LowResetVectorBase;
 extern uintptr_t resume_idle_cpu;
+#if defined(GENERIC_PSCI_SMP)
+extern void hakios_p1605_fault_clear(void);
+#endif
 void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
 void hakios_p1605_core13_on(void);
+void hakios_p1605_trace_c_stage(uint32_t phys_id, uint32_t stage);
+void hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm);
 void
 hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa)
 {
 	if (low_reset_pa) *low_reset_pa = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
 	if (resume_pa) *resume_pa = (uint64_t)ml_static_vtop((vm_offset_t)&resume_idle_cpu);
+}
+void
+hakios_p1605_trace_c_stage(uint32_t phys_id, uint32_t stage)
+{
+	if (phys_id != P1605_TARGET_BIG3_PHYS || stage == 0u || stage > 7u)
+		return;
+	if (__atomic_load_n(&hakios_p1605_resume_trace.armed, __ATOMIC_ACQUIRE) == 0u)
+		return;
+	__atomic_fetch_or(&hakios_p1605_resume_trace.stage_mask, (1u << stage), __ATOMIC_RELEASE);
+	__atomic_store_n(&hakios_p1605_resume_trace.last_stage, stage, __ATOMIC_RELEASE);
+	if (stage == P1605_STAGE_ARM_INIT_IDLE) {
+		uint64_t cur_sp = 0;
+		__asm__ volatile ("mov %0, sp" : "=r" (cur_sp));
+		hakios_p1605_resume_trace.sp_el1_entry = cur_sp;
+	}
+	__builtin_arm_dmb(DMB_SY);
+}
+void
+hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm)
+{
+	FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
+	__builtin_arm_dsb(DSB_SY);
+	if (out != NULL) {
+		*out = hakios_p1605_resume_trace;
+	}
+	if (disarm) {
+		__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);
+		FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
+		__builtin_arm_dsb(DSB_SY);
+	}
 }
 static inline void
 p1605_core13_off(void)
@@ -127,14 +163,21 @@ p1605_core13_off(void)
 	uintptr_t bid = hakios_p1605_3b2.intr_bid_va;
 	uintptr_t evt = hakios_p1605_3b2.pmu_evt_va;
 	if (bid == 0 || evt == 0) return;
+	__atomic_store_n(&hakios_p1605_3b2.wake_bridge_active, 1u, __ATOMIC_RELEASE);
 	volatile uint32_t *g2_en = (volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
 	volatile uint32_t *g1_up = (volatile uint32_t *)(bid + P1605_GRP1_UPEND_OFF);
 	volatile uint32_t *g1_cl = (volatile uint32_t *)(bid + P1605_GRP1_CLEAR_OFF);
 	volatile uint32_t *pe_en = (volatile uint32_t *)(evt + P1605_PMU_EVT_GRP2_OFF);
-	*g2_en = (*g2_en | P1605_BIG3_BIT);
+	uint32_t g2_cur = *g2_en;
+	uint32_t g2_want = g2_cur | P1605_BIG3_BIT;
+	if (p1605_reg_needs_write(g2_cur, g2_want))
+		*g2_en = g2_want;
 	if ((*g1_up & P1605_BIG3_BIT) != 0u)
 		*g1_cl = P1605_BIG3_BIT;
-	*pe_en = (*pe_en | P1605_BIG3_BIT);
+	uint32_t pe_cur = *pe_en;
+	uint32_t pe_want = pe_cur | P1605_BIG3_BIT;
+	if (p1605_reg_needs_write(pe_cur, pe_want))
+		*pe_en = pe_want;
 	__builtin_arm_dsb(DSB_SY);
 }
 void
@@ -143,15 +186,25 @@ hakios_p1605_core13_on(void)
 	uintptr_t bid = hakios_p1605_3b2.intr_bid_va;
 	uintptr_t evt = hakios_p1605_3b2.pmu_evt_va;
 	if (bid == 0 || evt == 0) return;
+	if (__atomic_exchange_n(&hakios_p1605_3b2.wake_bridge_active, 0u, __ATOMIC_ACQ_REL) == 0u)
+		return;
 	volatile uint32_t *g2_en = (volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
 	volatile uint32_t *g2_up = (volatile uint32_t *)(bid + P1605_GRP2_UPEND_OFF);
 	volatile uint32_t *g2_cl = (volatile uint32_t *)(bid + P1605_GRP2_CLEAR_OFF);
 	volatile uint32_t *pe_en = (volatile uint32_t *)(evt + P1605_PMU_EVT_GRP2_OFF);
-	*g2_en = (*g2_en & ~P1605_BIG3_BIT);
+	uint32_t g2_cur = *g2_en;
+	uint32_t g2_want = p1605_restore_bit(g2_cur, hakios_p1605_3b2.bid_en_before, P1605_BIG3_BIT);
+	if (p1605_reg_needs_write(g2_cur, g2_want))
+		*g2_en = g2_want;
 	if ((*g2_up & P1605_BIG3_BIT) != 0u)
 		*g2_cl = P1605_BIG3_BIT;
-	*pe_en = (*pe_en & ~P1605_BIG3_BIT);
+	uint32_t pe_cur = *pe_en;
+	uint32_t pe_want = p1605_restore_bit(pe_cur, hakios_p1605_3b2.pmu_evt_before, P1605_BIG3_BIT);
+	if (p1605_reg_needs_write(pe_cur, pe_want))
+		*pe_en = pe_want;
 	__builtin_arm_dsb(DSB_SY);
+	hakios_p1605_3b2.bid_en_after = *g2_en;
+	hakios_p1605_3b2.pmu_evt_after = *pe_en;
 }
 static inline void
 p1605_gicv2_cpu_resume(void)
@@ -804,17 +857,24 @@ cpu_idle(void)
 			    cpu_interrupt_is_pending(), hakios_p1605_3b2.attempts, hakios_p1605_3b2.smc_err,
 			    p1605_now, cpu_data_ptr->rtcPop, p1605_min, epa, lpa, rh, rpa)) {
 				hakios_p1605_3b2.attempts++;
+				hakios_p1605_3b2.rc_valid = 0u;
 				hakios_p1605_3b2.c2_enter_ticks = mach_absolute_time();
+				hakios_p1605_fault_clear();
+				hakios_p1605_resume_trace = (struct hakios_p1605_resume_trace){ .armed = 1u };
+				FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
 				__atomic_store_n(&hakios_p1605_3b2.in_c2, 1u, __ATOMIC_RELEASE);
 				CleanPoC_DcacheRegion((vm_offset_t)cpu_data_ptr, sizeof(*cpu_data_ptr));
 				CleanPoC_DcacheRegion((vm_offset_t)&hakios_p1605_3b2, sizeof(hakios_p1605_3b2));
+				__builtin_arm_dsb(DSB_SY);
 				p1605_core13_off();
 				int32_t rc = p1605_c2_smc(P1605_STATE_CORE_C2, epa);
 				/* Reached only on early wakeup (pending IRQ) or SMC error */
+				__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);
 				hakios_p1605_core13_on();
 				uint64_t dt = mach_absolute_time() - hakios_p1605_3b2.c2_enter_ticks;
 				hakios_p1605_3b2.last_rc = rc;
-				__atomic_store_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_RELEASE);
+				hakios_p1605_3b2.rc_valid = 1u;
+				__atomic_exchange_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_ACQ_REL);
 				if (rc == 0) {
 					hakios_p1605_3b2.resume_inline_ok++;
 					hakios_p1605_3b2.c2_dur_sum += dt;
@@ -911,30 +971,48 @@ cpu_idle_exit(boolean_t from_reset)
 	if (p12_id < 8 && __atomic_load_n(&hakios_p12_wfi_probe_enable, __ATOMIC_RELAXED))
 		__atomic_fetch_add(&hakios_p12_idle_exit_count[p12_id], 1, __ATOMIC_RELAXED);
 
+#if defined(GENERIC_PSCI_SMP)
+	if (from_reset) {
+		hakios_p1605_trace_c_stage(cpu_data_ptr->cpu_phys_id, P1605_STAGE_IDLE_EXIT_ENTRY);
+	}
+#endif
 	assert(exception_stack_pointer() != 0);
 
 	/* Back from WFI, unlock OSLAR and EDLAR. */
 	if (from_reset) {
 #if defined(GENERIC_PSCI_SMP)
+		bool p1605_resumed = false;
 		if (cpu_data_ptr->cpu_phys_id == P1605_TARGET_BIG3_PHYS &&
-		    __atomic_load_n(&hakios_p1605_3b2.in_c2, __ATOMIC_ACQUIRE) != 0u) {
+		    __atomic_exchange_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_ACQ_REL) != 0u) {
+			p1605_resumed = true;
 			hakios_p1605_core13_on();
 			p1605_gicv2_cpu_resume();
 			ClearIdlePop(TRUE);
 			uint64_t dt = mach_absolute_time() - hakios_p1605_3b2.c2_enter_ticks;
-			hakios_p1605_3b2.resume_reset_ok++;
 			hakios_p1605_3b2.last_rc = 0;
-			hakios_p1605_3b2.c2_dur_sum += dt;
-			if ((hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok) == 1u || dt < hakios_p1605_3b2.c2_dur_min)
-				hakios_p1605_3b2.c2_dur_min = dt;
-			if (dt > hakios_p1605_3b2.c2_dur_max)
-				hakios_p1605_3b2.c2_dur_max = dt;
-			__atomic_store_n(&hakios_p1605_3b2.in_c2, 0u, __ATOMIC_RELEASE);
+			hakios_p1605_3b2.rc_valid = 1u;
+			if (__atomic_load_n(&hakios_p1605_3b2.timed_out, __ATOMIC_ACQUIRE) == 0u) {
+				hakios_p1605_3b2.resume_reset_ok++;
+				hakios_p1605_3b2.c2_dur_sum += dt;
+				uint32_t ok_n = hakios_p1605_3b2.resume_reset_ok + hakios_p1605_3b2.resume_inline_ok;
+				if (ok_n == 1u || dt < hakios_p1605_3b2.c2_dur_min)
+					hakios_p1605_3b2.c2_dur_min = dt;
+				if (dt > hakios_p1605_3b2.c2_dur_max)
+					hakios_p1605_3b2.c2_dur_max = dt;
+			} else {
+				hakios_p1605_3b2.late_reset_ok++;
+			}
 			if (hakios_p1605_3b2.attempts >= P1605_TRIAL_LIMIT)
 				__atomic_store_n(&hakios_p1605_3b2.done, 1u, __ATOMIC_RELEASE);
 		}
 #endif
 		configure_coresight_registers(cpu_data_ptr);
+#if defined(GENERIC_PSCI_SMP)
+		if (p1605_resumed) {
+			hakios_p1605_trace_c_stage(cpu_data_ptr->cpu_phys_id, P1605_STAGE_IDLE_EXIT_DONE);
+			__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);
+		}
+#endif
 	}
 
 #if KPC

@@ -459,6 +459,28 @@ psci_smp_diag_sleh(uint32_t esr, uint64_t far, uint64_t elr, uint64_t spsr, uint
 	}
 }
 
+void hakios_p1605_fault_clear(void);
+void
+hakios_p1605_fault_clear(void)
+{
+	bzero(&psci_smp_start_fault, sizeof(psci_smp_start_fault));
+	FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
+	__builtin_arm_dsb(DSB_SY);
+}
+
+void hakios_p1605_fault_read(uint64_t *valid, uint64_t *esr, uint64_t *elr, uint64_t *far, uint64_t *src);
+void
+hakios_p1605_fault_read(uint64_t *valid, uint64_t *esr, uint64_t *elr, uint64_t *far, uint64_t *src)
+{
+	FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
+	__builtin_arm_dsb(DSB_SY);
+	if (valid) *valid = psci_smp_start_fault.valid;
+	if (esr) *esr = psci_smp_start_fault.esr;
+	if (elr) *elr = psci_smp_start_fault.elr;
+	if (far) *far = psci_smp_start_fault.far;
+	if (src) *src = psci_smp_start_fault.source;
+}
+
 /*
  * Start a registered processor: the platform's half of cpu_start(). Waits until the core has
  * joined the scheduler, and says what became of it if it has not: on a phone the log is all
