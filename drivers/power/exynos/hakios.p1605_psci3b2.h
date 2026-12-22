@@ -229,6 +229,13 @@ struct hakios_p1605_core_state {
     uint64_t c2_dur_sum;
     uint64_t c2_dur_max;
     uint64_t reset_handler;
+    uint32_t wake_irq_pending;
+    uint32_t wake_irq_sgi;
+    uint32_t wake_irq_ppi;
+    uint32_t wake_irq_spi;
+    uint32_t wake_irq_last;
+    uint32_t wake_intid[4];
+    uint32_t wake_intid_cnt[4];
 } __attribute__((aligned(64)));
 
 _Static_assert((sizeof(struct hakios_p1605_core_state) % 64u) == 0u,
@@ -356,6 +363,94 @@ p1605_smc_rc_action(int32_t rc, uint32_t consec_aborts_after)
     if (consec_aborts_after >= (uint32_t)P1605_MAX_CONSEC_ABORTS)
         return (uint32_t)P1605_RC_FATAL;
     return (uint32_t)P1605_RC_TRANSIENT_ABORT;
+}
+
+/* P1605-v11 (Optimization A): Record the very first acknowledged GIC INTID on
+ * a BIG core right after C2 exit (SGI <16, PPI 16..31, SPI >=32) into a small
+ * 4-slot histogram so live silicon reveals exact wakeup sources (e.g. BIG2). */
+static inline void
+p1605_record_wake_irq(struct hakios_p1605_core_state *cs, uint32_t intid)
+{
+    if (cs == NULL)
+        return;
+    cs->wake_irq_last = intid;
+    if (intid < 16u)
+        cs->wake_irq_sgi++;
+    else if (intid < 32u)
+        cs->wake_irq_ppi++;
+    else
+        cs->wake_irq_spi++;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        if (cs->wake_intid_cnt[i] > 0u && cs->wake_intid[i] == intid) {
+            cs->wake_intid_cnt[i]++;
+            return;
+        }
+        if (cs->wake_intid_cnt[i] == 0u) {
+            cs->wake_intid[i] = intid;
+            cs->wake_intid_cnt[i] = 1u;
+            return;
+        }
+    }
+}
+
+/* P1606-B (Optimization B): Active thermal bus relief for warm non-touch
+ * sustained workloads (e.g. Safari YouTube video playback at >=75 C / L2+).
+ * Steps MIF 1794 -> 1014 MHz (600 mV, 16.2 GB/s), INT 534 -> 336 MHz (656 mV,
+ * well above 178 MHz ECT MINLOCK), FSYS0 336 -> 200 MHz (625 mV), leaving DISP
+ * untouched at 400 MHz (0 underrun risk). Strictly obeys ECT MINLOCK ordering
+ * (MIF down while INT == 534 MHz; INT -> 534 MHz before MIF -> 1794 MHz). */
+enum {
+    P1606_BUS_MIF_KHZ = 1014000u,
+    P1606_BUS_INT_KHZ = 336000u,
+    P1606_BUS_FSYS0_KHZ = 200000u,
+    P1606_BUS_DISP_KHZ = 400000u,
+    P1606_BUS_QUIET_WINDOWS = 4u,
+    P1606_BUS_LOG_LIMIT = 8u
+};
+
+struct p1606_active_bus_state {
+    bool scaled;
+    bool fault;
+    uint32_t quiet_windows;
+    uint32_t enters;
+    uint32_t wakes;
+    int last_err;
+    uint32_t mif_khz;
+    uint32_t int_khz;
+    uint32_t fsys0_khz;
+};
+
+static inline bool
+p1606_active_bus_eligible(bool start_done, bool acpm_clean, bool static_bus_scaled,
+    bool any_fault, unsigned therm_level, uint32_t fingers,
+    int display_requested_on, bool ufs_busy_on_enter)
+{
+    if (!start_done || !acpm_clean || static_bus_scaled || any_fault)
+        return false;
+    if (display_requested_on != 1 || fingers != 0u || ufs_busy_on_enter)
+        return false;
+    return therm_level >= 2u;
+}
+
+/* Returns: 0 = no-op, 1 = enter active thermal bus relief, 2 = restore awake. */
+static inline uint32_t
+p1606_active_bus_eval(struct p1606_active_bus_state *st, bool eligible, bool force_wake)
+{
+    if (st == NULL)
+        return 0u;
+    if (st->fault) {
+        st->quiet_windows = 0u;
+        return st->scaled ? 2u : 0u;
+    }
+    if (force_wake || !eligible) {
+        st->quiet_windows = 0u;
+        return st->scaled ? 2u : 0u;
+    }
+    if (st->scaled)
+        return 0u;
+    if (st->quiet_windows < (uint32_t)P1606_BUS_QUIET_WINDOWS)
+        st->quiet_windows++;
+    return (st->quiet_windows >= (uint32_t)P1606_BUS_QUIET_WINDOWS) ? 1u : 0u;
 }
 
 static inline uint32_t

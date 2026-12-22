@@ -301,6 +301,44 @@ int main(void) {
     assert(p1605_smc_rc_action((int32_t)0xc0220000u, 2u) == P1605_RC_TRANSIENT_ABORT);
     assert(p1605_smc_rc_action((int32_t)0xc0220000u, 3u) == P1605_RC_FATAL);
 
+    /* P1605-v11 (Optimization A): Per-BIG-slot wake-IRQ classification & top-4 histogram */
+    struct hakios_p1605_core_state cs_irq = {0};
+    p1605_record_wake_irq(&cs_irq, 0u);
+    p1605_record_wake_irq(&cs_irq, 0u);
+    p1605_record_wake_irq(&cs_irq, 27u);
+    p1605_record_wake_irq(&cs_irq, 314u);
+    p1605_record_wake_irq(&cs_irq, 314u);
+    p1605_record_wake_irq(&cs_irq, 314u);
+    assert(cs_irq.wake_irq_sgi == 2u && cs_irq.wake_irq_ppi == 1u && cs_irq.wake_irq_spi == 3u);
+    assert(cs_irq.wake_irq_last == 314u);
+    assert(cs_irq.wake_intid[0] == 0u && cs_irq.wake_intid_cnt[0] == 2u);
+    assert(cs_irq.wake_intid[1] == 27u && cs_irq.wake_intid_cnt[1] == 1u);
+    assert(cs_irq.wake_intid[2] == 314u && cs_irq.wake_intid_cnt[2] == 3u);
+    assert(cs_irq.wake_intid_cnt[3] == 0u);
+
+    /* P1606-B (Optimization B): Active thermal bus relief eligibility & hysteresis */
+    assert(!p1606_active_bus_eligible(true, true, false, false, 1u, 0u, 1, false));
+    assert(p1606_active_bus_eligible(true, true, false, false, 2u, 0u, 1, false));
+    assert(p1606_active_bus_eligible(true, true, false, false, 4u, 0u, 1, false));
+    assert(!p1606_active_bus_eligible(true, true, false, false, 2u, 1u, 1, false));
+    assert(!p1606_active_bus_eligible(true, true, true, false, 2u, 0u, 1, false));
+    assert(!p1606_active_bus_eligible(true, true, false, true, 2u, 0u, 1, false));
+    assert(!p1606_active_bus_eligible(true, true, false, false, 2u, 0u, 0, false));
+    assert(!p1606_active_bus_eligible(true, true, false, false, 2u, 0u, 1, true));
+    struct p1606_active_bus_state bs = {0};
+    assert(p1606_active_bus_eval(&bs, true, false) == 0u && bs.quiet_windows == 1u);
+    assert(p1606_active_bus_eval(&bs, true, false) == 0u && bs.quiet_windows == 2u);
+    assert(p1606_active_bus_eval(&bs, true, false) == 0u && bs.quiet_windows == 3u);
+    assert(p1606_active_bus_eval(&bs, true, false) == 1u && bs.quiet_windows == 4u);
+    bs.scaled = true;
+    assert(p1606_active_bus_eval(&bs, true, false) == 0u);
+    assert(p1606_active_bus_eval(&bs, true, true) == 2u);
+    assert(p1606_active_bus_eval(&bs, false, false) == 2u);
+    bs.scaled = false;
+    assert(p1606_active_bus_eval(&bs, false, false) == 0u);
+    bs.fault = true;
+    assert(p1606_active_bus_eval(&bs, true, false) == 0u);
+
     printf("PASS test_s9_p1605_psci3b2\n");
     return 0;
 }

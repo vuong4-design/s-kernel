@@ -111,6 +111,7 @@ volatile uint64_t hakios_p124_wfi_bounds[4];
 #include "hakios_p1588_impl.h"
 #include <arm64/hakios.p1605_psci3b2.h>
 struct hakios_p1605_3b2_state hakios_p1605_3b2;
+static int8_t p1605_cpu_to_slot[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 struct hakios_p1605_resume_trace hakios_p1605_resume_trace = {0};
 extern unsigned int LowResetVectorBase;
 extern uintptr_t resume_idle_cpu;
@@ -466,6 +467,17 @@ void hakios_p124_irq_observe(int cpu,uint32_t intid,bool timer);
 void
 hakios_p124_irq_observe(int cpu,uint32_t intid,bool timer)
 {
+#if defined(GENERIC_PSCI_SMP)
+    if (cpu >= 0 && cpu < 8) {
+        int8_t p1605_s = __atomic_load_n(&p1605_cpu_to_slot[cpu], __ATOMIC_ACQUIRE);
+        if (p1605_s >= 0 && p1605_s < (int8_t)P1605_BIG_CORES) {
+            struct hakios_p1605_core_state *p1605_cs = &hakios_p1605_3b2.cores[(uint32_t)p1605_s];
+            if (__atomic_load_n(&p1605_cs->wake_irq_pending, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_exchange_n(&p1605_cs->wake_irq_pending, 0u, __ATOMIC_ACQ_REL) != 0u)
+                p1605_record_wake_irq(p1605_cs, intid);
+        }
+    }
+#endif
     if(cpu>=0 && cpu<8 && intid<1020 && hakios_p125_active()){
         if(timer)hakios_p125_inc((unsigned)cpu,P125_IRQ27,1);
         if(hakios_p127_mode() || (__atomic_load_n(&hakios_p12753_observe,__ATOMIC_ACQUIRE) && hakios_p125_active()))__atomic_fetch_add(&hakios_p127_irq[cpu][intid<16?0:intid<32?1:2],1,__ATOMIC_RELAXED);
@@ -1041,6 +1053,8 @@ cpu_idle(void)
 			uint64_t tpa = __atomic_load_n(&hakios_p1605_3b2.tramp_target_pa, __ATOMIC_ACQUIRE);
 			uint64_t rh = (uint64_t)cpu_data_ptr->cpu_reset_handler;
 			cs->cpu_id = p12_id;
+			if (p12_id < 8u)
+				__atomic_store_n(&p1605_cpu_to_slot[p12_id], (int8_t)slot, __ATOMIC_RELEASE);
 			cs->phys_id = cpu_data_ptr->cpu_phys_id;
 			cs->reset_handler = rh;
 			cs->reset_match = (rh == rpa) ? 1u : 0u;
@@ -1110,6 +1124,7 @@ cpu_idle(void)
 				__atomic_exchange_n(&cs->in_c2, 0u, __ATOMIC_ACQ_REL);
 				if (rc == 0) {
 					cs->consec_aborts = 0u;
+					__atomic_store_n(&cs->wake_irq_pending, 1u, __ATOMIC_RELEASE);
 					cs->resume_inline_ok++;
 					if (__atomic_load_n(&cs->sup_woke_seq, __ATOMIC_ACQUIRE) != cur_seq)
 						cs->wake_natural++;
@@ -1241,6 +1256,7 @@ cpu_idle_exit(boolean_t from_reset)
 				ClearIdlePop(TRUE);
 				uint64_t dt = mach_absolute_time() - cs->c2_enter_ticks;
 				cs->consec_aborts = 0u;
+				__atomic_store_n(&cs->wake_irq_pending, 1u, __ATOMIC_RELEASE);
 				cs->last_rc = 0;
 				cs->rc_valid = 1u;
 				if (__atomic_load_n(&cs->timed_out, __ATOMIC_ACQUIRE) == 0u &&
