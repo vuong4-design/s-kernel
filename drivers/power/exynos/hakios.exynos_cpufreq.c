@@ -181,6 +181,7 @@ extern void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa
 extern void hakios_p1605_core13_on(void);
 extern void gic_v3_irq_signal(uint32_t phys_id);
 extern uint32_t psci_smp_hvc;
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4]);
 #include <sys/param.h>
 #include <sys/systm.h>

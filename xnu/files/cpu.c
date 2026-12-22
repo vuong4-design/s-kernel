@@ -111,7 +111,7 @@ volatile uint64_t hakios_p124_wfi_bounds[4];
 #include "hakios_p1588_impl.h"
 #include <arm64/hakios.p1605_psci3b2.h>
 struct hakios_p1605_3b2_state hakios_p1605_3b2;
-extern uintptr_t LowResetVectorBase;
+extern unsigned int LowResetVectorBase;
 extern uintptr_t resume_idle_cpu;
 void hakios_p1605_get_vectors(uint64_t *low_reset_pa, uint64_t *resume_pa);
 void hakios_p1605_core13_on(void);
