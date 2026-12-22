@@ -241,6 +241,17 @@ int main(void) {
     assert(P1605_GICD_ITARGETSR0_OFF == 0x0800u && P1605_GICD_SPENDSGIR0_OFF == 0x0f20u);
     assert(P1605_BIG3_BIT == (1u << 3));
 
+    /* P1605-v8: screen-ON init settle + screen-ON & screen-OFF BIG C2 eligibility */
+    assert(p1605_want_big_c2(true, true, 0u, 1, false));
+    assert(!p1605_want_big_c2(true, true, 0u, 0, false)); /* first init waits for screen-ON */
+    assert(p1605_want_big_c2(true, true, 0u, 1, true));
+    assert(p1605_want_big_c2(true, true, 0u, 0, true));   /* screen-OFF allowed after init */
+    assert(!p1605_want_big_c2(false, true, 0u, 0, true));
+    assert(!p1605_want_big_c2(true, false, 0u, 0, true));
+    assert(!p1605_want_big_c2(true, true, 1u, 0, true));
+    assert(!p1605_want_big_c2(true, true, 0u, -1, true));
+    assert(!p1605_want_big_c2(true, true, 0u, 2, true));
+
     printf("PASS test_s9_p1605_psci3b2\n");
     return 0;
 }

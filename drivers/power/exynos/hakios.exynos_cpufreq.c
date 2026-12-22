@@ -1239,8 +1239,8 @@ p1605_3b2_fast_tick(uint64_t now)
         return;
     }
     static struct hakios_p1605_wake_watch w[P1605_BIG_CORES] = {{0}};
-    bool want = (hakios_p152_ready() && p1592_park.parked &&
-        hakios_display_requested_on() == 1 && !hakios_cpu_exit_mask);
+    bool want = p1605_want_big_c2(hakios_p152_ready() != 0, p1592_park.parked,
+        hakios_cpu_exit_mask, hakios_display_requested_on(), true);
     bool arm_any = want;
     bool any_in_c2 = false;
     for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
@@ -1324,8 +1324,9 @@ p1605_3b2_tick(void)
     uint32_t done = __atomic_load_n(&hakios_p1605_3b2.done, __ATOMIC_ACQUIRE) |
         __atomic_load_n(&hakios_p1605_3b2.tripped, __ATOMIC_ACQUIRE);
     if (!done) {
-        uint32_t want = (hakios_p152_ready() && p1592_park.parked &&
-            hakios_display_requested_on() == 1 && !hakios_cpu_exit_mask) ? 1u : 0u;
+        bool mmio_ready = (__atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) != 0u);
+        uint32_t want = p1605_want_big_c2(hakios_p152_ready() != 0, p1592_park.parked,
+            hakios_cpu_exit_mask, hakios_display_requested_on(), mmio_ready) ? 1u : 0u;
         if (want && !hakios_p1605_3b2.mmio_ready && !hakios_p1605_3b2.mmio_err) {
             vm_offset_t pe = ml_io_map(P1605_PMU_EVT_PAGE_PA, 0x1000);
             vm_offset_t bid = ml_io_map(P1605_INTR_BID_PA, 0x1000);
@@ -1405,6 +1406,11 @@ p1605_3b2_tick(void)
                     hakios_p1605_3b2.pmu_all4_samples++;
                     if (all4_off)
                         hakios_p1605_3b2.pmu_all4_off_samples++;
+                    if (hakios_display_requested_on() == 0) {
+                        hakios_p1605_3b2.pmu_disp_off_all4_samples++;
+                        if (all4_off)
+                            hakios_p1605_3b2.pmu_disp_off_all4_off_samples++;
+                    }
                 }
             }
         }
@@ -1459,11 +1465,12 @@ p1605_3b2_tick(void)
                     thits_tot += td.hits;
                     cms[s] = p1605_core_c2_ms(cs, NULL);
                 }
-                say("p1605-3b2-stress: att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u thits=%llu pmu4=%u/%u noncpu=0x%x\n",
+                say("p1605-3b2-stress: att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u thits=%llu pmu4=%u/%u off4=%u/%u noncpu=0x%x\n",
                     att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
                     rok, iok, err, to, nat, tmr, unp, rty,
                     (unsigned long long)thits_tot,
                     hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
+                    hakios_p1605_3b2.pmu_disp_off_all4_off_samples, hakios_p1605_3b2.pmu_disp_off_all4_samples,
                     hakios_p1605_3b2.pmu_noncpu_last);
                 say("p1605-3b2-c2ms: b0=%llums(%u/%u) b1=%llums(%u/%u) b2=%llums(%u/%u) b3=%llums(%u/%u) th=%llu/%llu/%llu/%llu\n",
                     (unsigned long long)cms[0], hakios_p1605_3b2.cores[0].pmu_off_samples, hakios_p1605_3b2.cores[0].pmu_samples,
@@ -1564,7 +1571,7 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
     hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
     char out[1024];
-    snprintf(out,sizeof(out),"version=7 armed=%u done=%u tripped=%u trip_slot=%u pin_lit=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
+    snprintf(out,sizeof(out),"version=8 armed=%u done=%u tripped=%u trip_slot=%u pin_lit=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu",
         __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.tripped,__ATOMIC_ACQUIRE),
@@ -1572,6 +1579,7 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
         att[0] + att[1] + att[2] + att[3], att[0], att[1], att[2], att[3],
         rok, iok, err, to, nat, tmr, unp, rty,
         hakios_p1605_3b2.pmu_all4_off_samples, hakios_p1605_3b2.pmu_all4_samples,
+        hakios_p1605_3b2.pmu_disp_off_all4_off_samples, hakios_p1605_3b2.pmu_disp_off_all4_samples,
         hakios_p1605_3b2.pmu_noncpu_last,
         (unsigned long long)cms[0], (unsigned long long)cms[1],
         (unsigned long long)cms[2], (unsigned long long)cms[3],
@@ -2861,6 +2869,8 @@ boost(uint64_t now)
 	    (interactive(now) || __atomic_load_n(&fingers, __ATOMIC_ACQUIRE) != 0)) {
 		p1592_idle_force_unpark(&p1592_park);
 		cores_set(SCION_BIG_CORES, now);
+		if (p1605_big_c2_busy())
+			p1605_3b2_fast_tick(now);
 		__atomic_store_n(&p1592_pub_unparks, p1592_park.unparks, __ATOMIC_RELAXED);
 		__atomic_store_n(&p1592_pub_big_rec, big_cores, __ATOMIC_RELAXED);
 	}

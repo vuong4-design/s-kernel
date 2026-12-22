@@ -249,6 +249,8 @@ struct hakios_p1605_3b2_state {
     uint32_t pmu_noncpu_last;
     uint32_t pmu_all4_samples;
     uint32_t pmu_all4_off_samples;
+    uint32_t pmu_disp_off_all4_samples;
+    uint32_t pmu_disp_off_all4_off_samples;
     uint64_t min_ticks;
     uint64_t wake_retry1_ticks;
     uint64_t wake_retry2_ticks;
@@ -264,6 +266,21 @@ struct hakios_p1605_3b2_state {
     uintptr_t gicc_va;
     struct hakios_p1605_core_state cores[P1605_BIG_CORES];
 };
+
+/* P1605-v8: First-time MMIO/trampoline setup still waits for screen-ON boot
+ * settle (display_requested_on == 1). Once initialized, allow core-only C2 on
+ * BIG0..BIG3 during BOTH screen-ON (1) and screen-OFF (0) idle whenever BIG is
+ * soft-parked and no CPU exit is in progress. */
+static inline bool
+p1605_want_big_c2(bool p152_ready, bool big_parked, uint32_t cpu_exit_mask,
+    int display_requested_on, bool mmio_ready)
+{
+    if (!p152_ready || !big_parked || cpu_exit_mask != 0u)
+        return false;
+    if (!mmio_ready && display_requested_on != 1)
+        return false;
+    return (display_requested_on == 1 || display_requested_on == 0);
+}
 
 static inline int
 p1605_big_core_slot(uint32_t phys_id)
