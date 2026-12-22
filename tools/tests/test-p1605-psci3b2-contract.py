@@ -20,11 +20,19 @@ class TestP1605Psci3b2Big3C2(unittest.TestCase):
         self.assertIn("drivers/power/exynos/hakios.p1605_psci3b2.h osfmk/arm64/hakios.p1605_psci3b2.h", fcopy)
         self.assertIn("P1605_TARGET_BIG3_PHYS = 0x103u", hdr)
         self.assertIn("P1605_STATE_CORE_C2 = 0x00010000u", hdr)
+        self.assertIn("P1605_CPU_INFORM_C2 = 1u", hdr)
+        self.assertIn("P1605_PMU_BASE_PA = 0x14060000u", hdr)
+        self.assertIn("P1605_CPU_INFORM_BIG3_OFF = 0x087cu", hdr)
         self.assertIn("P1605_PMU_EVT_PAGE_PA = 0x14067000u", hdr)
         self.assertIn("P1605_INTR_BID_PA = 0x14070000u", hdr)
+        self.assertIn("P1605_GRP1_ENABLE_OFF = 0x0100u", hdr)
         self.assertIn("P1605_GICD_PA = 0x10101000u", hdr)
         self.assertIn("P1605_GICC_PA = 0x10102000u", hdr)
+        self.assertIn("P1605_GICD_ITARGETSR0_OFF = 0x0800u", hdr)
+        self.assertIn("P1605_GICD_SPENDSGIR0_OFF = 0x0f20u", hdr)
         self.assertIn("p1605_restore_bit(", hdr)
+        self.assertIn("p1605_should_disarm_trace(", hdr)
+        self.assertIn("p1605_late_trace_changed(", hdr)
         self.assertIn("p1605_supervisor_step(", hdr)
         self.assertIn("struct hakios_p1605_resume_trace", hdr)
         self.assertNotIn("PE_parse_boot_argn", hdr)
@@ -35,11 +43,14 @@ class TestP1605Psci3b2Big3C2(unittest.TestCase):
         self.assertIn("#include <arm64/hakios.p1605_psci3b2.h>", xcpu)
         self.assertIn("p1605_big3_c2_admit(", xcpu)
         self.assertIn("p1605_core13_off();", xcpu)
+        self.assertIn("*ci = P1605_CPU_INFORM_C2;", xcpu)
+        self.assertIn("uint32_t ci_want = hakios_p1605_3b2.cpu_inform_before;", xcpu)
         self.assertIn("p1605_c2_smc(P1605_STATE_CORE_C2, epa)", xcpu)
         self.assertIn("hakios_p1605_core13_on();", xcpu)
         self.assertIn("p1605_restore_bit(", xcpu)
         self.assertIn("p1605_reg_needs_write(", xcpu)
         self.assertIn("wake_bridge_active", xcpu)
+        self.assertIn("big3_gic_target", xcpu)
         self.assertIn("p1605_gicv2_cpu_resume();", xcpu)
         self.assertIn("CleanPoC_DcacheRegion(", xcpu)
         self.assertIn("hakios_p1605_trace_c_stage(", xcpu)
@@ -67,22 +78,37 @@ class TestP1605Psci3b2Big3C2(unittest.TestCase):
         self.assertNotIn("if (!want || !hakios_p1605_3b2.mmio_ready) return;", cpu)
         self.assertIn("hakios_p8_m3_snapshot(&snap)", cpu)
         self.assertIn("gic_v3_irq_signal(P1605_TARGET_BIG3_PHYS)", cpu)
-        self.assertIn("hakios_p1605_trace_snapshot(&tr, true)", cpu)
+        self.assertIn("hakios_p1605_gic_v2_target_for_phys(P1605_TARGET_BIG3_PHYS)", cpu)
+        # Option 1B keep-armed guard: never unconditionally disarm trace on timeout
+        self.assertIn("p1605_should_disarm_trace(", cpu)
+        self.assertNotIn("hakios_p1605_trace_snapshot(&tr, true)", cpu)
+        self.assertIn("p1605_late_trace_changed(", cpu)
         self.assertIn("hakios_p1605_fault_read(", cpu)
         self.assertIn("p1605-3b2-meta:", cpu)
         self.assertIn("p1605-3b2:", cpu)
+        self.assertIn("p1605-3b2-obs:", cpu)
+        self.assertIn("p1605-3b2-gic:", cpu)
         self.assertIn("p1605-3b2-trace:", cpu)
+        self.assertIn("p1605-3b2-late:", cpu)
         self.assertIn("rc_valid=%u", cpu)
         self.assertIn("p1605_psci3b2", cpu)
         self.assertIn("BIG CPU_OFF REFUSED", pe)
-        # Never write unverified CPU_INFORM register (read-only observation only)
-        self.assertNotIn("P1605_CPU_INFORM_BIG3_OFF) =", cpu)
 
     def test_resume_trace_patcher_wired_in_fork(self):
         fork_sh = read("xnu/fork.sh")
         patcher = read("xnu/p1605-resume-trace.py")
-        self.assertIn('python3 "$HERE/p1605-resume-trace.py" osfmk/arm64/start.s osfmk/arm/arm_init.c', fork_sh)
-        for marker in ("P1605_RESUME_TRACE_S1", "P1605_RESUME_TRACE_S2", "P1605_RESUME_TRACE_S3", "P1605_RESUME_TRACE_S4", "P1605_RESUME_TRACE_S5"):
+        self.assertIn(
+            'python3 "$HERE/p1605-resume-trace.py" osfmk/arm64/start.s osfmk/arm/arm_init.c osfmk/arm64/gic_v3_irq.c',
+            fork_sh,
+        )
+        for marker in (
+            "P1605_RESUME_TRACE_S1",
+            "P1605_RESUME_TRACE_S2",
+            "P1605_RESUME_TRACE_S3",
+            "P1605_RESUME_TRACE_S4",
+            "P1605_RESUME_TRACE_S5",
+            "P1605_GIC_V2_TARGET_OBS",
+        ):
             self.assertIn(marker, patcher)
 
     def test_sibling_policies_untouched(self):

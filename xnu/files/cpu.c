@@ -160,10 +160,18 @@ hakios_p1605_trace_snapshot(struct hakios_p1605_resume_trace *out, bool disarm)
 static inline void
 p1605_core13_off(void)
 {
+	uintptr_t pmu0 = hakios_p1605_3b2.pmu_base_va;
 	uintptr_t bid = hakios_p1605_3b2.intr_bid_va;
 	uintptr_t evt = hakios_p1605_3b2.pmu_evt_va;
-	if (bid == 0 || evt == 0) return;
+	if (pmu0 == 0 || bid == 0 || evt == 0) return;
 	__atomic_store_n(&hakios_p1605_3b2.wake_bridge_active, 1u, __ATOMIC_RELEASE);
+	/* Step (a): Samsung pmucal_powermode_hint(CPU_INFORM_C2) at 0x1406087c */
+	volatile uint32_t *ci = (volatile uint32_t *)(pmu0 + P1605_CPU_INFORM_BIG3_OFF);
+	uint32_t ci_cur = *ci;
+	if (p1605_reg_needs_write(ci_cur, P1605_CPU_INFORM_C2))
+		*ci = P1605_CPU_INFORM_C2;
+	__builtin_arm_dsb(DSB_SY);
+	/* Step (b): Samsung core13_off (#ifndef ACPM_FRAMEWORK) */
 	volatile uint32_t *g2_en = (volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
 	volatile uint32_t *g1_up = (volatile uint32_t *)(bid + P1605_GRP1_UPEND_OFF);
 	volatile uint32_t *g1_cl = (volatile uint32_t *)(bid + P1605_GRP1_CLEAR_OFF);
@@ -183,11 +191,19 @@ p1605_core13_off(void)
 void
 hakios_p1605_core13_on(void)
 {
+	uintptr_t pmu0 = hakios_p1605_3b2.pmu_base_va;
 	uintptr_t bid = hakios_p1605_3b2.intr_bid_va;
 	uintptr_t evt = hakios_p1605_3b2.pmu_evt_va;
-	if (bid == 0 || evt == 0) return;
+	if (pmu0 == 0 || bid == 0 || evt == 0) return;
 	if (__atomic_exchange_n(&hakios_p1605_3b2.wake_bridge_active, 0u, __ATOMIC_ACQ_REL) == 0u)
 		return;
+	/* Step (a): Restore exact saved CPU_INFORM[7] value (cpu_inform_before) */
+	volatile uint32_t *ci = (volatile uint32_t *)(pmu0 + P1605_CPU_INFORM_BIG3_OFF);
+	uint32_t ci_cur = *ci;
+	uint32_t ci_want = hakios_p1605_3b2.cpu_inform_before;
+	if (p1605_reg_needs_write(ci_cur, ci_want))
+		*ci = ci_want;
+	/* Step (b): Restore exact saved wake-bridge bits */
 	volatile uint32_t *g2_en = (volatile uint32_t *)(bid + P1605_GRP2_ENABLE_OFF);
 	volatile uint32_t *g2_up = (volatile uint32_t *)(bid + P1605_GRP2_UPEND_OFF);
 	volatile uint32_t *g2_cl = (volatile uint32_t *)(bid + P1605_GRP2_CLEAR_OFF);
@@ -203,6 +219,7 @@ hakios_p1605_core13_on(void)
 	if (p1605_reg_needs_write(pe_cur, pe_want))
 		*pe_en = pe_want;
 	__builtin_arm_dsb(DSB_SY);
+	hakios_p1605_3b2.cpu_inform_after = *ci;
 	hakios_p1605_3b2.bid_en_after = *g2_en;
 	hakios_p1605_3b2.pmu_evt_after = *pe_en;
 }
@@ -859,14 +876,25 @@ cpu_idle(void)
 				hakios_p1605_3b2.attempts++;
 				hakios_p1605_3b2.rc_valid = 0u;
 				hakios_p1605_3b2.c2_enter_ticks = mach_absolute_time();
+				{
+					uintptr_t gicd = hakios_p1605_3b2.gicd_va;
+					uintptr_t gicc = hakios_p1605_3b2.gicc_va;
+					if (gicd != 0 && gicc != 0) {
+						hakios_p1605_3b2.big3_gic_target = (uint32_t)(*(volatile uint8_t *)(gicd + P1605_GICD_ITARGETSR0_OFF));
+						hakios_p1605_3b2.big3_gic_isen0 = *(volatile uint32_t *)(gicd + P1605_GICD_ISENABLER0_OFF);
+						hakios_p1605_3b2.big3_gic_spendsgi0 = *(volatile uint32_t *)(gicd + P1605_GICD_SPENDSGIR0_OFF);
+						hakios_p1605_3b2.big3_gicc_ctlr = *(volatile uint32_t *)(gicc + P1605_GICC_CTLR_OFF);
+						hakios_p1605_3b2.big3_gicc_pmr = *(volatile uint32_t *)(gicc + P1605_GICC_PMR_OFF);
+					}
+				}
 				hakios_p1605_fault_clear();
 				hakios_p1605_resume_trace = (struct hakios_p1605_resume_trace){ .armed = 1u };
 				FlushPoC_DcacheRegion((vm_offset_t)&hakios_p1605_resume_trace, sizeof(hakios_p1605_resume_trace));
+				p1605_core13_off();
 				__atomic_store_n(&hakios_p1605_3b2.in_c2, 1u, __ATOMIC_RELEASE);
 				CleanPoC_DcacheRegion((vm_offset_t)cpu_data_ptr, sizeof(*cpu_data_ptr));
 				CleanPoC_DcacheRegion((vm_offset_t)&hakios_p1605_3b2, sizeof(hakios_p1605_3b2));
 				__builtin_arm_dsb(DSB_SY);
-				p1605_core13_off();
 				int32_t rc = p1605_c2_smc(P1605_STATE_CORE_C2, epa);
 				/* Reached only on early wakeup (pending IRQ) or SMC error */
 				__atomic_store_n(&hakios_p1605_resume_trace.armed, 0u, __ATOMIC_RELEASE);

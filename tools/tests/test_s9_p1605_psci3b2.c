@@ -17,7 +17,7 @@ int main(void) {
     assert(!p1605_entry_pa_valid(0x8834ca004ull, 0x8834ca004ull));
     assert(!p1605_entry_pa_valid(0x8834cb000ull, 0x8834ca000ull));
 
-    /* Bug 2 fix: wake-bridge restore must preserve initial bit state (never blindly clear) */
+    /* Bug 2 fix: wake-bridge & CPU_INFORM restore must preserve initial state */
     assert(p1605_restore_bit(0x00000008u, 0x00000000u, P1605_BIG3_BIT) == 0x00000000u);
     assert(p1605_restore_bit(0x00000018u, 0x00000000u, P1605_BIG3_BIT) == 0x00000010u);
     assert(p1605_restore_bit(0x00000008u, 0x00000008u, P1605_BIG3_BIT) == 0x00000008u);
@@ -28,6 +28,24 @@ int main(void) {
     assert(!p1605_reg_needs_write(0xffffffffu, 0xffffffffu | P1605_BIG3_BIT));
     assert(p1605_reg_needs_write(0x00000000u, 0x00000000u | P1605_BIG3_BIT));
     assert(p1605_reg_needs_write(0x00000008u, p1605_restore_bit(0x00000008u, 0x00000000u, P1605_BIG3_BIT)));
+    /* Option 1B CPU_INFORM_C2 write & exact restore */
+    assert(P1605_CPU_INFORM_C2 == 1u);
+    assert(p1605_reg_needs_write(0u, P1605_CPU_INFORM_C2));
+    assert(!p1605_reg_needs_write(P1605_CPU_INFORM_C2, P1605_CPU_INFORM_C2));
+    assert(p1605_reg_needs_write(P1605_CPU_INFORM_C2, 0u));
+    assert(!p1605_reg_needs_write(0u, 0u));
+
+    /* Option 1B post-timeout keep-armed & late-resume change detector */
+    assert(!p1605_should_disarm_trace(true));
+    assert(p1605_should_disarm_trace(false));
+    assert(!p1605_late_trace_changed(0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 2u, 0u, 0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 0u, 0u, 1u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 0u, 0u, 0u, 0u, 1u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 0u, 0u, 0u, 0u, 0u, 0ull, 1ull, 0u, 0u, 0u, 0u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0ull, 0u, 1u, 0u, 0u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 1u, 0u, 0u));
+    assert(p1605_late_trace_changed(0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 1u));
 
     /* Bug 1 fix: supervisor MUST keep monitoring & enforcing timeout if want drops while in_c2==true */
     {
@@ -38,17 +56,14 @@ int main(void) {
         assert((a1 & (P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI)) == (P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI));
         assert((a1 & P1605_SUP_TIMEOUT) == 0u);
 
-        /* Tick 2 with want==false triggers prompt wakeup SGI + sample */
         uint32_t a2 = p1605_supervisor_step(false, true, true, &wt, &arm);
         assert(!arm && wt == 2u);
         assert((a2 & (P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI)) == (P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI));
 
-        /* Tick 3 sends SGI + sample */
         uint32_t a3 = p1605_supervisor_step(false, true, true, &wt, &arm);
         assert(!arm && wt == 3u);
         assert((a3 & (P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI)) == (P1605_SUP_SAMPLE | P1605_SUP_SEND_SGI));
 
-        /* Ticks 4 & 5 wait, Tick 6 enforces timeout even though want stayed false */
         assert(p1605_supervisor_step(false, true, true, &wt, &arm) == P1605_SUP_NOOP && wt == 4u && !arm);
         assert(p1605_supervisor_step(false, true, true, &wt, &arm) == P1605_SUP_NOOP && wt == 5u && !arm);
         uint32_t a6 = p1605_supervisor_step(false, true, true, &wt, &arm);
@@ -102,7 +117,6 @@ int main(void) {
     assert(p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Disarm / done / !mmio_ready / irq_pending */
     assert(!p1605_big3_c2_admit(false, 6u, 0x103u, false, true, false, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
@@ -115,14 +129,12 @@ int main(void) {
     assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, true, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Bounded 3 trials & halt on SMC error */
     assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 3u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
     assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 1u, 1u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Never core 0, never LITTLE 0x000..0x003, never BIG0..2 */
     assert(!p1605_big3_c2_admit(true, 0u, 0x103u, false, true, false, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
@@ -138,7 +150,6 @@ int main(void) {
     assert(!p1605_big3_c2_admit(true, 1u, 0x000u, false, true, false, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0x8834ca000ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
-    /* Entry / reset_handler mismatch rejected */
     assert(!p1605_big3_c2_admit(true, 6u, 0x103u, false, true, false, 0u, 0u,
         1000ull, 130000ull, 120000ull, 0ull, 0x8834ca000ull,
         0x8834cd000ull, 0x8834cd000ull));
@@ -149,8 +160,9 @@ int main(void) {
     /* Exact Exynos 9810 register constants */
     assert(P1605_PMU_BASE_PA == 0x14060000u && P1605_CPU_INFORM_BIG3_OFF == 0x087cu);
     assert(P1605_PMU_EVT_PAGE_PA == 0x14067000u && P1605_PMU_EVT_GRP2_OFF == 0x0f08u);
-    assert(P1605_INTR_BID_PA == 0x14070000u && P1605_GRP2_ENABLE_OFF == 0x0200u);
+    assert(P1605_INTR_BID_PA == 0x14070000u && P1605_GRP1_ENABLE_OFF == 0x0100u && P1605_GRP2_ENABLE_OFF == 0x0200u);
     assert(P1605_GICD_PA == 0x10101000u && P1605_GICC_PA == 0x10102000u);
+    assert(P1605_GICD_ITARGETSR0_OFF == 0x0800u && P1605_GICD_SPENDSGIR0_OFF == 0x0f20u);
     assert(P1605_BIG3_BIT == (1u << 3));
 
     printf("PASS test_s9_p1605_psci3b2\n");

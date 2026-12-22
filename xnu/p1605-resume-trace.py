@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Inject read/mark-only P1605 BIG3 warm-reset resume stage trace into start.s and arm_init.c.
+"""Inject read/mark-only P1605 BIG3 warm-reset resume stage trace into start.s and arm_init.c,
+and read-only GICv2 target-mask observer into gic_v3_irq.c.
 Does not alter cold-boot paths (guarded by BIG3 MPIDR 0x103 + hakios_p1605_resume_trace.armed != 0)
 and performs zero MMIO writes."""
 from pathlib import Path
@@ -98,6 +99,27 @@ ARM_INIT_S5_PATCH = (
     "\tcpu_idle_exit(TRUE);\n"
 )
 
+GIC_MARKER = "/* P1605_GIC_V2_TARGET_OBS */"
+GIC_ANCHOR = "\n#endif /* GENERIC_GIC_V3_IRQ */\n"
+GIC_PATCH = """
+/* P1605_GIC_V2_TARGET_OBS */
+uint32_t hakios_p1605_gic_v2_target_for_phys(uint32_t phys_id);
+uint32_t
+hakios_p1605_gic_v2_target_for_phys(uint32_t phys_id)
+{
+\tif (!gic_v2) {
+\t\treturn 0u;
+\t}
+\tfor (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+\t\tuint8_t target = os_atomic_load(&gic_v2_target[cpu], acquire);
+\t\tif (target != 0 && gic_v2_phys[cpu] == (phys_id & 0xffffu)) {
+\t\t\treturn (uint32_t)target;
+\t\t}
+\t}
+\treturn 0u;
+}
+""" + GIC_ANCHOR
+
 
 def patch_start_s(source: str) -> str:
     if START_S_MARKER in source:
@@ -129,6 +151,16 @@ def patch_arm_init(source: str) -> str:
     )
 
 
+def patch_gic_v3_irq(source: str) -> str:
+    if GIC_MARKER in source:
+        if source.count(GIC_MARKER) != 1:
+            raise ValueError("P1605 gic_v3_irq.c observer inconsistent")
+        return source
+    if source.count(GIC_ANCHOR) != 1:
+        raise ValueError(f"P1605 gic_v3_irq.c anchor mismatch ({source.count(GIC_ANCHOR)})")
+    return source.replace(GIC_ANCHOR, GIC_PATCH, 1)
+
+
 if __name__ == "__main__":
     start_path = Path(sys.argv[1])
     arm_init_path = Path(sys.argv[2])
@@ -140,4 +172,10 @@ if __name__ == "__main__":
     a_new = patch_arm_init(a_orig)
     if a_new != a_orig:
         arm_init_path.write_text(a_new, encoding="utf-8")
-    print("P1605 resume trace: stages 1..5 installed (read/mark only)")
+    if len(sys.argv) >= 4:
+        gic_path = Path(sys.argv[3])
+        g_orig = gic_path.read_text(encoding="utf-8")
+        g_new = patch_gic_v3_irq(g_orig)
+        if g_new != g_orig:
+            gic_path.write_text(g_new, encoding="utf-8")
+    print("P1605 resume trace + GICv2 target observer installed (read/mark only)")
