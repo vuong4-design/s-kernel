@@ -364,6 +364,18 @@ int main(void) {
     assert(p1606_active_big_cap_khz(true, 2u, 0u, true, false) == 0u);  /* touch_held lifts cap */
     assert(p1606_active_big_cap_khz(true, 2u, 0u, false, true) == 0u);  /* wake_req lifts cap */
 
+    /* P1606-C (LITTLE): Active thermal non-touch LITTLE frequency ceiling */
+    assert(P1606_LIT_CAP_L2_KHZ == 715000u && P1606_LIT_CAP_L3_KHZ == 598000u);
+    assert(p1606_active_lit_cap_khz(false, 2u, 0u, false, false, false) == 0u);
+    assert(p1606_active_lit_cap_khz(true, 1u, 0u, false, false, false) == 0u);
+    assert(p1606_active_lit_cap_khz(true, 2u, 0u, false, false, false) == 715000u);
+    assert(p1606_active_lit_cap_khz(true, 3u, 0u, false, false, false) == 598000u);
+    assert(p1606_active_lit_cap_khz(true, 4u, 0u, false, false, false) == 598000u);
+    assert(p1606_active_lit_cap_khz(true, 2u, 1u, false, false, false) == 0u); /* finger lifts cap */
+    assert(p1606_active_lit_cap_khz(true, 2u, 0u, true, false, false) == 0u);  /* touch_held lifts cap */
+    assert(p1606_active_lit_cap_khz(true, 2u, 0u, false, true, false) == 0u);  /* wake_req lifts cap */
+    assert(p1606_active_lit_cap_khz(true, 2u, 0u, false, false, true) == 0u);  /* UFS busy lifts cap */
+
     printf("PASS test_s9_p1605_psci3b2\n");
     return 0;
 }

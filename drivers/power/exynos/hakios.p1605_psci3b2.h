@@ -241,6 +241,7 @@ struct hakios_p1605_core_state {
     uint32_t timer_mig_early;
     uint32_t timer_mig_local;
     uint32_t timer_mig_empty;
+    uint32_t spi_moved;
 } __attribute__((aligned(64)));
 
 _Static_assert((sizeof(struct hakios_p1605_core_state) % 64u) == 0u,
@@ -434,7 +435,9 @@ enum {
     P1606_BUS_QUIET_WINDOWS = 2u,
     P1606_BUS_LOG_LIMIT = 8u,
     P1606_BIG_CAP_L2_KHZ = 858000u, /* active thermal non-touch BIG cap at L2 (75..79 C) */
-    P1606_BIG_CAP_L3_KHZ = 741000u  /* active thermal non-touch BIG cap at L3 (80..84 C) */
+    P1606_BIG_CAP_L3_KHZ = 741000u, /* active thermal non-touch BIG cap at L3 (80..84 C) */
+    P1606_LIT_CAP_L2_KHZ = 715000u, /* active thermal non-touch LITTLE cap at L2 (75..79 C) */
+    P1606_LIT_CAP_L3_KHZ = 598000u  /* active thermal non-touch LITTLE cap at L3+ (>=80 C) */
 };
 
 struct p1606_active_bus_state {
@@ -497,6 +500,24 @@ p1606_active_big_cap_khz(bool bus_active, unsigned therm_level,
         return (uint32_t)P1606_BIG_CAP_L2_KHZ;
     if (therm_level == 3u)
         return (uint32_t)P1606_BIG_CAP_L3_KHZ;
+    return 0u;
+}
+
+/* P1606-C (LITTLE): Active thermal non-touch LITTLE frequency ceiling paired
+ * with P1606-B. Prevents LITTLE from climbing to 949..1053 MHz once BIG is
+ * capped at 858 MHz (observed in CI #56), capping LITTLE at 715 MHz (L2) and
+ * 598 MHz (L3+, safely >= 598 MHz attainable floor). Lifts immediately on
+ * touch, wake_req, or P1533 UFS activity. */
+static inline uint32_t
+p1606_active_lit_cap_khz(bool bus_active, unsigned therm_level,
+    uint32_t fingers, bool touch_held, bool wake_req, bool ufs_busy)
+{
+    if (!bus_active || wake_req || fingers != 0u || touch_held || ufs_busy)
+        return 0u;
+    if (therm_level == 2u)
+        return (uint32_t)P1606_LIT_CAP_L2_KHZ;
+    if (therm_level >= 3u)
+        return (uint32_t)P1606_LIT_CAP_L3_KHZ;
     return 0u;
 }
 

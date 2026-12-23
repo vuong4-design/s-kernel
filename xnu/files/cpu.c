@@ -1269,8 +1269,13 @@ cpu_idle_exit(boolean_t from_reset)
 				p1605_resumed = true;
 				hakios_p1605_core_on(slot);
 				p1605_gicv2_cpu_resume(slot);
-				ClearIdlePop(TRUE);
-				uint64_t dt = mach_absolute_time() - cs->c2_enter_ticks;
+				uint64_t p1605_exit_now = mach_absolute_time();
+				/* P1605-v13: Only treat CNTV as expired on warm-reset resume if
+				 * rtcPop has actually elapsed; otherwise ClearIdlePop(FALSE)
+				 * reprograms CNTV via setPop(rtcPop) so reset-zeroed CNTV_CVAL
+				 * does not fire a spurious PPI 27 ahead of the real wake IRQ. */
+				ClearIdlePop(p1605_exit_now >= cpu_data_ptr->rtcPop ? TRUE : FALSE);
+				uint64_t dt = p1605_exit_now - cs->c2_enter_ticks;
 				cs->consec_aborts = 0u;
 				__atomic_store_n(&cs->wake_irq_pending, 1u, __ATOMIC_RELEASE);
 				cs->last_rc = 0;
