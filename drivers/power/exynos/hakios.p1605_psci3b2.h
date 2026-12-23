@@ -395,16 +395,17 @@ p1605_record_wake_irq(struct hakios_p1605_core_state *cs, uint32_t intid)
 
 /* P1606-B (Optimization B): Active thermal bus relief for warm non-touch
  * sustained workloads (e.g. Safari YouTube video playback at >=75 C / L2+).
- * Steps MIF 1794 -> 1014 MHz (600 mV, 16.2 GB/s), INT 534 -> 336 MHz (656 mV,
- * well above 178 MHz ECT MINLOCK), FSYS0 336 -> 200 MHz (625 mV), leaving DISP
- * untouched at 400 MHz (0 underrun risk). Strictly obeys ECT MINLOCK ordering
- * (MIF down while INT == 534 MHz; INT -> 534 MHz before MIF -> 1794 MHz). */
+ * Steps MIF 1794 -> 1014 MHz (600 mV, 16.2 GB/s) and INT 534 -> 336 MHz
+ * (656 mV, well above 178 MHz ECT MINLOCK), leaving FSYS0 untouched at 336 MHz
+ * (so routine UFS I/O and 5 s var-flush never wake P1606-B) and DISP untouched
+ * at 400 MHz (0 underrun risk). Strictly obeys ECT MINLOCK ordering (MIF down
+ * while INT == 534 MHz; INT -> 534 MHz before MIF -> 1794 MHz). */
 enum {
     P1606_BUS_MIF_KHZ = 1014000u,
     P1606_BUS_INT_KHZ = 336000u,
-    P1606_BUS_FSYS0_KHZ = 200000u,
+    P1606_BUS_FSYS0_KHZ = 336000u,
     P1606_BUS_DISP_KHZ = 400000u,
-    P1606_BUS_QUIET_WINDOWS = 4u,
+    P1606_BUS_QUIET_WINDOWS = 2u,
     P1606_BUS_LOG_LIMIT = 8u
 };
 

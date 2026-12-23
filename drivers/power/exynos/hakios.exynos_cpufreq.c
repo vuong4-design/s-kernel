@@ -2082,7 +2082,10 @@ p1606_bus_enter_locked(void)
 		p1594_bus_st.int_khz = P1606_BUS_INT_KHZ;
 		p1606_bus_st.int_khz = P1606_BUS_INT_KHZ;
 	}
-	int e_fsys = (e_int == 0) ? hakios_acpm_dvfs_set(6u, P1606_BUS_FSYS0_KHZ) : 0;
+	/* Keep FSYS0 untouched at 336 MHz (P1606_BUS_FSYS0_KHZ == P1594_FSYS0_AWAKE_KHZ)
+	 * so routine UFS I/O and 5 s var-flush run safely without waking P1606-B. */
+	int e_fsys = (e_int == 0 && (uint32_t)P1606_BUS_FSYS0_KHZ != P1594_FSYS0_AWAKE_KHZ)
+	    ? hakios_acpm_dvfs_set(6u, P1606_BUS_FSYS0_KHZ) : 0;
 	if (e_int == 0 && e_fsys == 0) {
 		p1594_bus_st.fsys0_khz = P1606_BUS_FSYS0_KHZ;
 		p1606_bus_st.fsys0_khz = P1606_BUS_FSYS0_KHZ;
@@ -2109,14 +2112,12 @@ void
 hakios_p1594_bus_wake_reason_sync(unsigned source)
 {
 	p96d_note_wake(source);
-	bool wake_p1594 = (__atomic_load_n(&p1594_bus_active, __ATOMIC_ACQUIRE) != 0u);
-	bool wake_p1606 = (source == P96D_SRC_UFS) && (__atomic_load_n(&p1606_bus_active, __ATOMIC_ACQUIRE) != 0u);
-	if (!wake_p1594 && !wake_p1606)
+	/* P1606-B keeps FSYS0 at 336 MHz, DISP at 400 MHz, INT at 336 MHz, and MIF
+	 * at 1014 MHz (16.2 GB/s), so DECON/Mali/MFC/UFS (including 5 s var-flush)
+	 * do not wake P1606-B; only static-screen P1594 bus restores here. */
+	if (__atomic_load_n(&p1594_bus_active, __ATOMIC_ACQUIRE) == 0u)
 		return;
-	if (wake_p1594)
-		__atomic_store_n(&p1594_bus_wake_req, 1u, __ATOMIC_RELEASE);
-	if (wake_p1606)
-		__atomic_store_n(&p1606_bus_wake_req, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&p1594_bus_wake_req, 1u, __ATOMIC_RELEASE);
 	if (ml_at_interrupt_context()) {
 		__atomic_fetch_add(&p96d_irq_deferred,1u,__ATOMIC_RELAXED);
 		if (p1594_bus_wake_call)
@@ -2124,10 +2125,7 @@ hakios_p1594_bus_wake_reason_sync(unsigned source)
 		return;
 	}
 	lck_mtx_lock(&p1594_bus_lock);
-	if (wake_p1594)
-		p1594_bus_restore_locked();
-	if (wake_p1606 || p1606_bus_st.scaled)
-		p1606_bus_restore_locked(6u);
+	p1594_bus_restore_locked();
 	lck_mtx_unlock(&p1594_bus_lock);
 }
 
@@ -2144,7 +2142,7 @@ p1594_bus_wake_worker(__unused thread_call_param_t a, __unused thread_call_param
 	if (p1594_bus_st.scaled || __atomic_load_n(&p1594_bus_active, __ATOMIC_ACQUIRE) != 0u ||
 	    __atomic_load_n(&p1594_bus_wake_req, __ATOMIC_ACQUIRE) != 0u)
 		p1594_bus_restore_locked();
-	if (p1606_bus_st.scaled || __atomic_load_n(&p1606_bus_wake_req, __ATOMIC_ACQUIRE) != 0u)
+	if (__atomic_load_n(&p1606_bus_wake_req, __ATOMIC_ACQUIRE) != 0u)
 		p1606_bus_restore_locked(4u);
 	lck_mtx_unlock(&p1594_bus_lock);
 }

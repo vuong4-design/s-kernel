@@ -317,6 +317,9 @@ int main(void) {
     assert(cs_irq.wake_intid_cnt[3] == 0u);
 
     /* P1606-B (Optimization B): Active thermal bus relief eligibility & hysteresis */
+    assert(P1606_BUS_MIF_KHZ == 1014000u && P1606_BUS_INT_KHZ == 336000u);
+    assert(P1606_BUS_FSYS0_KHZ == 336000u && P1606_BUS_DISP_KHZ == 400000u);
+    assert(P1606_BUS_QUIET_WINDOWS == 2u);
     assert(!p1606_active_bus_eligible(true, true, false, false, 1u, 0u, 1, false));
     assert(p1606_active_bus_eligible(true, true, false, false, 2u, 0u, 1, false));
     assert(p1606_active_bus_eligible(true, true, false, false, 4u, 0u, 1, false));
@@ -327,9 +330,7 @@ int main(void) {
     assert(!p1606_active_bus_eligible(true, true, false, false, 2u, 0u, 1, true));
     struct p1606_active_bus_state bs = {0};
     assert(p1606_active_bus_eval(&bs, true, false) == 0u && bs.quiet_windows == 1u);
-    assert(p1606_active_bus_eval(&bs, true, false) == 0u && bs.quiet_windows == 2u);
-    assert(p1606_active_bus_eval(&bs, true, false) == 0u && bs.quiet_windows == 3u);
-    assert(p1606_active_bus_eval(&bs, true, false) == 1u && bs.quiet_windows == 4u);
+    assert(p1606_active_bus_eval(&bs, true, false) == 1u && bs.quiet_windows == 2u);
     bs.scaled = true;
     assert(p1606_active_bus_eval(&bs, true, false) == 0u);
     assert(p1606_active_bus_eval(&bs, true, true) == 2u);
