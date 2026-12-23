@@ -944,6 +944,45 @@ codec_read(int16_t *samples, UInt32 frames)
 	mic_heard += have;
 }
 
+/* P1607-v1: read-only 5 s audio HAL I/O timing & thread CPU counters (active playback only). */
+static struct {
+	uint64_t win_start_ns;
+	uint64_t win_tid;
+	uint64_t win_u_us;
+	uint64_t win_s_us;
+	uint32_t calls;
+	uint64_t frames;
+	uint64_t refused;
+	uint64_t wall_ns;
+	uint64_t write_ns;
+} p1607_aud;
+
+static void
+p1607_aud_sample_self(uint64_t *tid_out, uint64_t *u_us_out, uint64_t *s_us_out)
+{
+	thread_t self = mach_thread_self();
+	uint64_t tid = 0, u_us = 0, s_us = 0;
+
+	if (self != MACH_PORT_NULL) {
+		thread_identifier_info_data_t ident;
+		mach_msg_type_number_t ni = THREAD_IDENTIFIER_INFO_COUNT;
+		if (thread_info(self, THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ni) == KERN_SUCCESS) {
+			tid = ident.thread_id;
+		}
+		thread_basic_info_data_t basic;
+		mach_msg_type_number_t nb = THREAD_BASIC_INFO_COUNT;
+		if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&basic, &nb) == KERN_SUCCESS &&
+		    basic.user_time.seconds >= 0 && basic.system_time.seconds >= 0) {
+			u_us = (uint64_t)basic.user_time.seconds * 1000000ull + (uint64_t)basic.user_time.microseconds;
+			s_us = (uint64_t)basic.system_time.seconds * 1000000ull + (uint64_t)basic.system_time.microseconds;
+		}
+		mach_port_deallocate(mach_task_self(), self);
+	}
+	*tid_out = tid;
+	*u_us_out = u_us;
+	*s_us_out = s_us;
+}
+
 static OSStatus
 start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
 {
@@ -1039,45 +1078,6 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
  * tree says the phone's haptics are "closed-loop": see mkidentity.py.) Said the first times, with
  * how loud.
  */
-/* P1607-v1: read-only 5 s audio HAL I/O timing & thread CPU counters (active playback only). */
-static struct {
-	uint64_t win_start_ns;
-	uint64_t win_tid;
-	uint64_t win_u_us;
-	uint64_t win_s_us;
-	uint32_t calls;
-	uint64_t frames;
-	uint64_t refused;
-	uint64_t wall_ns;
-	uint64_t write_ns;
-} p1607_aud;
-
-static void
-p1607_aud_sample_self(uint64_t *tid_out, uint64_t *u_us_out, uint64_t *s_us_out)
-{
-	thread_t self = mach_thread_self();
-	uint64_t tid = 0, u_us = 0, s_us = 0;
-
-	if (self != MACH_PORT_NULL) {
-		thread_identifier_info_data_t ident;
-		mach_msg_type_number_t ni = THREAD_IDENTIFIER_INFO_COUNT;
-		if (thread_info(self, THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ni) == KERN_SUCCESS) {
-			tid = ident.thread_id;
-		}
-		thread_basic_info_data_t basic;
-		mach_msg_type_number_t nb = THREAD_BASIC_INFO_COUNT;
-		if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&basic, &nb) == KERN_SUCCESS &&
-		    basic.user_time.seconds >= 0 && basic.system_time.seconds >= 0) {
-			u_us = (uint64_t)basic.user_time.seconds * 1000000ull + (uint64_t)basic.user_time.microseconds;
-			s_us = (uint64_t)basic.system_time.seconds * 1000000ull + (uint64_t)basic.system_time.microseconds;
-		}
-		mach_port_deallocate(mach_task_self(), self);
-	}
-	*tid_out = tid;
-	*u_us_out = u_us;
-	*s_us_out = s_us;
-}
-
 static int haptic = -1;          /* the motor driver; -2: not there (the kernel runs without haptic=5) */
 static unsigned haptic_said;
 
