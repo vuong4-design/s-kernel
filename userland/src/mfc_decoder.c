@@ -85,8 +85,10 @@ struct mfc_decoder {
 	struct {
 		uint64_t win_start_ns;
 		uint64_t win_tid;
-		uint32_t calls, emits, drops, zc_calls, tid_changes;
-		uint64_t in_bytes, wall_ns, nal_ns, ioctl_ns, lock_ns, emit_ns, cpu_us;
+		uint32_t calls, emits, drops, zc_calls, tid_changes, copy_frames;
+		uint64_t copy_rows, copy_bytes, in_bytes;
+		uint64_t wall_ns, nal_wall_ns, ioctl_wall_ns, lock_wall_ns, emit_wall_ns;
+		uint64_t cpu_us, nal_cpu_us, ioctl_cpu_us, emit_cpu_us;
 	} p1607;
 };
 
@@ -94,7 +96,7 @@ static unsigned p1573_create_count,p1573_refused_count;
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[512];
 	va_list ap;
 	int n;
 
@@ -133,6 +135,25 @@ p1607_self_tid_and_cpu_us(uint64_t *cpu_us_out)
 		*cpu_us_out = cpu;
 	}
 	return tid;
+}
+
+static uint64_t
+p1607_self_cpu_us(void)
+{
+	thread_t self = mach_thread_self();
+	uint64_t cpu = 0;
+
+	if (self != MACH_PORT_NULL) {
+		thread_basic_info_data_t basic;
+		mach_msg_type_number_t nb = THREAD_BASIC_INFO_COUNT;
+		if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&basic, &nb) == KERN_SUCCESS &&
+		    basic.user_time.seconds >= 0 && basic.system_time.seconds >= 0) {
+			cpu = ((uint64_t)basic.user_time.seconds + (uint64_t)basic.system_time.seconds) * 1000000ull +
+			    (uint64_t)basic.user_time.microseconds + (uint64_t)basic.system_time.microseconds;
+		}
+		mach_port_deallocate(mach_task_self(), self);
+	}
+	return cpu;
 }
 
 static void
@@ -406,8 +427,14 @@ emit(struct mfc_decoder *d, uint32_t tag, CVPixelBufferRef image)
         if(frames73==1 || frames73%64==0)say("p1573-vt-mfc: id=%u event=%s count=%u scope=hardware_emit_path\n",d->p1573_id,image?"frame":"drop",frames73);
         if(image)d->p1607.emits++;else d->p1607.drops++;
 		uint64_t emit_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		uint64_t emit_c0 = p1607_self_cpu_us();
 		VTDecoderSessionEmitDecodedFrame_(d->session, d->pending[i], noErr, image != NULL ? 0 : 2 /* kVTDecodeInfo_FrameDropped */, image);
-		d->p1607.emit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - emit_t0;
+		uint64_t emit_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		uint64_t emit_c1 = p1607_self_cpu_us();
+		d->p1607.emit_wall_ns += emit_t1 - emit_t0;
+		if (emit_c1 >= emit_c0) {
+			d->p1607.emit_cpu_us += emit_c1 - emit_c0;
+		}
 		/*
 		 * The frame crosses to the client's process after this returns, and until the client has it nothing says it is in use: released now, the pool gives it out again and the
 		 * next frame overwrites it. (Seen on the phone, mfc_vt at full speed: frame 0 with frame 1's picture, and one frame of the burst at a drain.) So the last few stay held.
@@ -448,10 +475,17 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 		d->p1607.zc_calls++;
 		request.surface = surface != NULL ? IOSurfaceGetID(surface) : 0;
 		uint64_t io_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		uint64_t io_c0 = p1607_self_cpu_us();
 		int io_rc = ioctl(d->fd, HAKIOS_MFC_DECODE, &request);
-		d->p1607.ioctl_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - io_t0;
+		int io_err = io_rc != 0 ? errno : 0;
+		uint64_t io_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		uint64_t io_c1 = p1607_self_cpu_us();
+		d->p1607.ioctl_wall_ns += io_t1 - io_t0;
+		if (io_c1 >= io_c0) {
+			d->p1607.ioctl_cpu_us += io_c1 - io_c0;
+		}
 		if (io_rc != 0) {
-			int why = errno;
+			int why = io_err;
 
 			d->spare = image;
 			if (why == ENXIO && !d->first_done) {
@@ -478,7 +512,7 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 			uint64_t lk_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			IOSurfaceLock(surface, 0, NULL);
 			IOSurfaceUnlock(surface, 0, NULL);
-			d->p1607.lock_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lk_t0;
+			d->p1607.lock_wall_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lk_t0;
 		}
 		if (finished != NULL) {
 			*finished = request.finished != 0;
@@ -497,6 +531,7 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 		slots_free(d, request.used);
 		return noErr;
 	}
+	uint64_t lk_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	CVPixelBufferLockBaseAddress(image, 0);
 	request.y = (uint64_t)(uintptr_t)CVPixelBufferGetBaseAddressOfPlane(image, 0);
 	request.uv = (uint64_t)(uintptr_t)CVPixelBufferGetBaseAddressOfPlane(image, 1);
@@ -504,18 +539,36 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 	request.uv_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 1);
 	request.room_width = (uint32_t)CVPixelBufferGetWidth(image);
 	request.room_height = (uint32_t)CVPixelBufferGetHeight(image);
-	if (ioctl(d->fd, HAKIOS_MFC_DECODE, &request) != 0) {
+	uint64_t io_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	d->p1607.lock_wall_ns += io_t0 - lk_t0;
+	uint64_t io_c0 = p1607_self_cpu_us();
+	int io_rc = ioctl(d->fd, HAKIOS_MFC_DECODE, &request);
+	int io_err = io_rc != 0 ? errno : 0;
+	uint64_t io_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t io_c1 = p1607_self_cpu_us();
+	d->p1607.ioctl_wall_ns += io_t1 - io_t0;
+	if (io_c1 >= io_c0) {
+		d->p1607.ioctl_cpu_us += io_c1 - io_c0;
+	}
+	if (io_rc != 0) {
 		/* EBADMSG: this frame's data; the rest (the block has died, the stream outgrew its buffers): the session cannot go on, and VideoToolbox's client makes a new one, in software if need be */
-		status = errno == EBADMSG ? ERR_BAD_DATA : ERR_MALFUNCTION;
+		status = io_err == EBADMSG ? ERR_BAD_DATA : ERR_MALFUNCTION;
 		if (status == ERR_MALFUNCTION) {
-			say("hakios: mfc: a decode fails: %d\n", errno);
+			say("hakios: mfc: a decode fails: %d\n", io_err);
 		}
 	}
+	uint64_t ul_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	CVPixelBufferUnlockBaseAddress(image, 0);
+	d->p1607.lock_wall_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ul_t0;
 	if (finished != NULL) {
 		*finished = request.finished != 0;
 	}
 	if (status == noErr && request.shown) {
+		uint32_t cw = request.width != 0 ? request.width : d->width;
+		uint32_t ch = request.height != 0 ? request.height : d->height;
+		d->p1607.copy_frames++;
+		d->p1607.copy_rows += (uint64_t)ch + (uint64_t)(ch / 2u);
+		d->p1607.copy_bytes += (uint64_t)cw * (uint64_t)ch + (uint64_t)cw * (uint64_t)(ch / 2u);
 		emit(d, request.shown_tag, image);
 		CVPixelBufferRelease(image);
 	} else {
@@ -570,7 +623,12 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 	}
 	d->stream_bytes = room;
 	free(source);
-	d->p1607.nal_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - df_t0;
+	uint64_t nal_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t nal_c1 = p1607_self_cpu_us();
+	d->p1607.nal_wall_ns += nal_t1 - df_t0;
+	if (nal_c1 >= cpu_t0) {
+		d->p1607.nal_cpu_us += nal_c1 - cpu_t0;
+	}
 	if (d->stream == NULL) {
 		VTDecoderSessionEmitDecodedFrame_(d->session, frame, ERR_MALFUNCTION, 0, NULL);
 		return noErr;
@@ -620,13 +678,18 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 	}
 	if (df_t1 - d->p1607.win_start_ns >= 5000000000ull) {
 		uint64_t span_ms = (df_t1 - d->p1607.win_start_ns) / 1000000ull;
-		say("p1607-mfc: id=%u tid=%llu tid_chg=%u span_ms=%llu calls=%u emits=%u drops=%u zc=%u in_kb=%llu wall_us=%llu nal_us=%llu ioctl_us=%llu lock_us=%llu emit_us=%llu cpu_us=%llu\n",
+		uint64_t io_w_us = d->p1607.ioctl_wall_ns / 1000ull;
+		uint64_t io_wait_us = io_w_us > d->p1607.ioctl_cpu_us ? (io_w_us - d->p1607.ioctl_cpu_us) : 0ull;
+		say("p1607-mfc: id=%u tid=%llu tid_chg=%u span_ms=%llu calls=%u emits=%u drops=%u zc=%u cp_frm=%u cp_rows=%llu cp_kb=%llu in_kb=%llu wall_us=%llu nal_w=%llu io_w=%llu io_wait=%llu lk_w=%llu em_w=%llu cpu_us=%llu nal_c=%llu io_c=%llu em_c=%llu\n",
 		    d->p1573_id, (unsigned long long)d->p1607.win_tid, d->p1607.tid_changes,
 		    (unsigned long long)span_ms, d->p1607.calls, d->p1607.emits, d->p1607.drops,
-		    d->p1607.zc_calls, (unsigned long long)(d->p1607.in_bytes >> 10),
-		    (unsigned long long)(d->p1607.wall_ns / 1000ull), (unsigned long long)(d->p1607.nal_ns / 1000ull),
-		    (unsigned long long)(d->p1607.ioctl_ns / 1000ull), (unsigned long long)(d->p1607.lock_ns / 1000ull),
-		    (unsigned long long)(d->p1607.emit_ns / 1000ull), (unsigned long long)d->p1607.cpu_us);
+		    d->p1607.zc_calls, d->p1607.copy_frames, (unsigned long long)d->p1607.copy_rows,
+		    (unsigned long long)(d->p1607.copy_bytes >> 10), (unsigned long long)(d->p1607.in_bytes >> 10),
+		    (unsigned long long)(d->p1607.wall_ns / 1000ull), (unsigned long long)(d->p1607.nal_wall_ns / 1000ull),
+		    (unsigned long long)io_w_us, (unsigned long long)io_wait_us,
+		    (unsigned long long)(d->p1607.lock_wall_ns / 1000ull), (unsigned long long)(d->p1607.emit_wall_ns / 1000ull),
+		    (unsigned long long)d->p1607.cpu_us, (unsigned long long)d->p1607.nal_cpu_us,
+		    (unsigned long long)d->p1607.ioctl_cpu_us, (unsigned long long)d->p1607.emit_cpu_us);
 		p1607_media_pc_sample(d->p1573_id);
 		memset(&d->p1607, 0, sizeof(d->p1607));
 		d->p1607.win_start_ns = df_t1;

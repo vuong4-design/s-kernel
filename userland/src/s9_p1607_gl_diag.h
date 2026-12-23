@@ -1,4 +1,4 @@
-/* P1607-v1: read-only compositor frame-type & scene-change telemetry.
+/* P1607-v2: read-only compositor frame-type & scene-change telemetry.
  * Pure bounded context-local accumulators; zero GL calls, zero policy changes. */
 #ifndef S9_P1607_GL_DIAG_H
 #define S9_P1607_GL_DIAG_H
@@ -14,6 +14,10 @@ enum {
 	P1607_UPLOAD_SRC_ATTACH = 0u,
 	P1607_UPLOAD_SRC_BIND = 1u,
 	P1607_UPLOAD_SRC_OTHER = 2u,
+	P1607_RT_DEFAULT_FB = 0u,
+	P1607_RT_DISPLAY_SWAPCHAIN = 1u,
+	P1607_RT_OFFSCREEN_SURF = 2u,
+	P1607_RT_RAW_FBO = 3u,
 };
 
 struct s9_p1607_draw_meta {
@@ -34,6 +38,7 @@ struct s9_p1607_gl_diag {
 	uint32_t cur_vid_att;
 	uint32_t cur_vid_bnd;
 	uint32_t cur_vid_sids[P1607_MAX_VID_SIDS];
+	uint32_t cur_vid_seeds[P1607_MAX_VID_SIDS];
 	uint32_t cur_vid_sid_n;
 	uint32_t cur_ui_uploads;
 	uint32_t cur_ui_att;
@@ -56,6 +61,7 @@ struct s9_p1607_gl_diag {
 	uint64_t prev_draw_hash[P1607_MAX_TRACKED_DRAWS];
 	uint64_t prev_extra_draw_hash;
 	uint32_t prev_vid_sids[P1607_MAX_VID_SIDS];
+	uint32_t prev_vid_seeds[P1607_MAX_VID_SIDS];
 	uint32_t prev_vid_sid_n;
 
 	/* 5 s window accumulators (reset on report). */
@@ -63,8 +69,10 @@ struct s9_p1607_gl_diag {
 	uint32_t vid_frames;
 	uint32_t vid_1sid_frames;
 	uint32_t vid_2plus_sid_frames;
+	uint32_t vid_sid_max;
 	uint32_t vid_dup_upload_frames;
 	uint32_t vid_same_prev_sid_frames;
+	uint32_t vid_same_prev_seed_frames;
 	uint32_t vid_plus_ui_frames;
 	uint32_t vid_att_uploads;
 	uint32_t vid_bnd_uploads;
@@ -123,6 +131,58 @@ s9_p1607_fnv_bytes(uint64_t h, const void *ptr, size_t len)
 	return h;
 }
 
+/*
+ * Canonicalize equivalent display swapchain render targets while preserving
+ * distinct offscreen IOSurface targets and raw non-IOSurface FBOs.
+ */
+static inline uint64_t
+s9_p1607_hash_render_target(uint64_t h, uint32_t framebuffer, uint32_t colour,
+    bool has_image, bool is_target, uint32_t img_sid, uint32_t img_w, uint32_t img_h,
+    bool img_invert)
+{
+	if (framebuffer == 0u) {
+		return s9_p1607_fnv_u32(h, P1607_RT_DEFAULT_FB);
+	}
+	if (has_image) {
+		if (is_target && img_w >= 1000u && img_h >= 2000u) {
+			h = s9_p1607_fnv_u32(h, P1607_RT_DISPLAY_SWAPCHAIN);
+			h = s9_p1607_fnv_u32(h, img_w);
+			h = s9_p1607_fnv_u32(h, img_h);
+			h = s9_p1607_fnv_u32(h, img_invert ? 1u : 0u);
+			return h;
+		}
+		h = s9_p1607_fnv_u32(h, P1607_RT_OFFSCREEN_SURF);
+		h = s9_p1607_fnv_u32(h, is_target ? 1u : 0u);
+		h = s9_p1607_fnv_u32(h, img_sid);
+		h = s9_p1607_fnv_u32(h, img_w);
+		h = s9_p1607_fnv_u32(h, img_h);
+		h = s9_p1607_fnv_u32(h, img_invert ? 1u : 0u);
+		return h;
+	}
+	h = s9_p1607_fnv_u32(h, P1607_RT_RAW_FBO);
+	h = s9_p1607_fnv_u32(h, framebuffer);
+	h = s9_p1607_fnv_u32(h, colour);
+	return h;
+}
+
+static inline uint64_t
+s9_p1607_hash_bound_tex(uint64_t h, uint32_t tex, bool has_image,
+    uint32_t sid, uint32_t seed, uint32_t plane, uint32_t w, uint32_t h_px)
+{
+	if (has_image) {
+		h = s9_p1607_fnv_u32(h, 1u);
+		h = s9_p1607_fnv_u32(h, sid);
+		h = s9_p1607_fnv_u32(h, seed);
+		h = s9_p1607_fnv_u32(h, plane);
+		h = s9_p1607_fnv_u32(h, w);
+		h = s9_p1607_fnv_u32(h, h_px);
+		return h;
+	}
+	h = s9_p1607_fnv_u32(h, 0u);
+	h = s9_p1607_fnv_u32(h, tex);
+	return h;
+}
+
 static inline bool
 s9_p1607_is_video_surface(uint32_t pixfmt, uint32_t plane_count)
 {
@@ -135,8 +195,9 @@ s9_p1607_is_video_surface(uint32_t pixfmt, uint32_t plane_count)
 }
 
 static inline void
-s9_p1607_note_upload(struct s9_p1607_gl_diag *d, uint32_t sid, uint32_t pixfmt,
-    uint32_t plane_count, uint32_t w, uint32_t h, uint64_t bytes, uint32_t src)
+s9_p1607_note_upload(struct s9_p1607_gl_diag *d, uint32_t sid, uint32_t seed,
+    uint32_t pixfmt, uint32_t plane_count, uint32_t w, uint32_t h,
+    uint64_t bytes, uint32_t src)
 {
 	if (s9_p1607_is_video_surface(pixfmt, plane_count)) {
 		d->cur_vid_uploads++;
@@ -148,12 +209,15 @@ s9_p1607_note_upload(struct s9_p1607_gl_diag *d, uint32_t sid, uint32_t pixfmt,
 		bool seen = false;
 		for (uint32_t i = 0; i < d->cur_vid_sid_n; i++) {
 			if (d->cur_vid_sids[i] == sid) {
+				d->cur_vid_seeds[i] = seed;
 				seen = true;
 				break;
 			}
 		}
 		if (!seen && d->cur_vid_sid_n < P1607_MAX_VID_SIDS) {
-			d->cur_vid_sids[d->cur_vid_sid_n++] = sid;
+			d->cur_vid_sids[d->cur_vid_sid_n] = sid;
+			d->cur_vid_seeds[d->cur_vid_sid_n] = seed;
+			d->cur_vid_sid_n++;
 		}
 	} else {
 		d->cur_ui_uploads++;
@@ -261,6 +325,9 @@ s9_p1607_finish_frame(struct s9_p1607_gl_diag *d, uint32_t draws, uint32_t tris,
 
 	if (d->cur_vid_uploads > 0u) {
 		d->vid_frames++;
+		if (d->cur_vid_sid_n > d->vid_sid_max) {
+			d->vid_sid_max = d->cur_vid_sid_n;
+		}
 		if (d->cur_vid_sid_n == 1u) {
 			d->vid_1sid_frames++;
 		} else if (d->cur_vid_sid_n >= 2u) {
@@ -273,27 +340,40 @@ s9_p1607_finish_frame(struct s9_p1607_gl_diag *d, uint32_t draws, uint32_t tris,
 			d->vid_plus_ui_frames++;
 		}
 		if (d->prev_vid_sid_n > 0u && d->cur_vid_sid_n > 0u) {
-			bool all_in_prev = true;
+			bool all_sid_in_prev = true;
+			bool all_seed_in_prev = true;
 			for (uint32_t i = 0; i < d->cur_vid_sid_n; i++) {
-				bool hit = false;
+				bool hit_sid = false;
+				bool hit_seed = false;
 				for (uint32_t j = 0; j < d->prev_vid_sid_n; j++) {
 					if (d->cur_vid_sids[i] == d->prev_vid_sids[j]) {
-						hit = true;
+						hit_sid = true;
+						if (d->cur_vid_seeds[i] == d->prev_vid_seeds[j]) {
+							hit_seed = true;
+						}
 						break;
 					}
 				}
-				if (!hit) {
-					all_in_prev = false;
+				if (!hit_sid) {
+					all_sid_in_prev = false;
+					all_seed_in_prev = false;
 					break;
 				}
+				if (!hit_seed) {
+					all_seed_in_prev = false;
+				}
 			}
-			if (all_in_prev) {
+			if (all_sid_in_prev) {
 				d->vid_same_prev_sid_frames++;
+			}
+			if (all_seed_in_prev) {
+				d->vid_same_prev_seed_frames++;
 			}
 		}
 		d->prev_vid_sid_n = d->cur_vid_sid_n;
 		for (uint32_t i = 0; i < d->cur_vid_sid_n; i++) {
 			d->prev_vid_sids[i] = d->cur_vid_sids[i];
+			d->prev_vid_seeds[i] = d->cur_vid_seeds[i];
 		}
 	} else if (total_uploads > 0u) {
 		d->ui_only_frames++;
@@ -356,8 +436,10 @@ s9_p1607_reset_window(struct s9_p1607_gl_diag *d)
 	d->vid_frames = 0u;
 	d->vid_1sid_frames = 0u;
 	d->vid_2plus_sid_frames = 0u;
+	d->vid_sid_max = 0u;
 	d->vid_dup_upload_frames = 0u;
 	d->vid_same_prev_sid_frames = 0u;
+	d->vid_same_prev_seed_frames = 0u;
 	d->vid_plus_ui_frames = 0u;
 	d->vid_att_uploads = 0u;
 	d->vid_bnd_uploads = 0u;

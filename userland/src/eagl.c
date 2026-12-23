@@ -1782,7 +1782,7 @@ surface_to_texture(struct eagl *e, struct image *image)
     if(p1279_gl_on && image->seed!=seed)image->p12710_baseline_stale=true;
 	image->seed = seed;
 	if (p1279_gl_on) {
-		s9_p1607_note_upload(&e->p1607, IOSurfaceGetID(surface),
+		s9_p1607_note_upload(&e->p1607, IOSurfaceGetID(surface), seed,
 		    (uint32_t)IOSurfaceGetPixelFormat(surface),
 		    (uint32_t)IOSurfaceGetPlaneCount(surface),
 		    (uint32_t)image->width, (uint32_t)image->height,
@@ -3122,9 +3122,10 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
                 for(unsigned j=0;j<e->image_count;j++){e->images[j].p12710_hash_bytes=0;e->images[j].p12710_hash_us=0;e->images[j].p12710_hash_n=0;}
                 {
                     struct s9_p1607_gl_diag *g7=&e->p1607;
-                    say("p1607-gl-cls: ctx=%p frames=%u vid=%u(s1=%u,s2=%u,dup=%u,same=%u,ui=%u,att=%u,bnd=%u) ui_only=%u(att=%u,bnd=%u,kb=%llu) z_rep=%u z_chg=%u(first=%u,dc=%u) draws=%u..%u(d18=%u,d19=%u,doth=%u) zmask=0x%x\n",
+                    say("p1607-gl-cls: ctx=%p frames=%u vid=%u(s1=%u,s2=%u,smax=%u,dup=%u,same=%u,sseed=%u,ui=%u,att=%u,bnd=%u) ui_only=%u(att=%u,bnd=%u,kb=%llu) z_rep=%u z_chg=%u(first=%u,dc=%u) draws=%u..%u(d18=%u,d19=%u,doth=%u) zmask=0x%x\n",
                         (void*)e,g7->frames,g7->vid_frames,g7->vid_1sid_frames,g7->vid_2plus_sid_frames,
-                        g7->vid_dup_upload_frames,g7->vid_same_prev_sid_frames,g7->vid_plus_ui_frames,
+                        g7->vid_sid_max,g7->vid_dup_upload_frames,g7->vid_same_prev_sid_frames,
+                        g7->vid_same_prev_seed_frames,g7->vid_plus_ui_frames,
                         g7->vid_att_uploads,g7->vid_bnd_uploads,g7->ui_only_frames,g7->ui_att_uploads,
                         g7->ui_bnd_uploads,(unsigned long long)(g7->ui_bytes>>10),
                         g7->zero_repeat_frames,g7->zero_change_frames,g7->zero_first_frames,
@@ -5355,8 +5356,14 @@ p1607_record_draw(struct eagl *e, GLenum mode, GLint first, GLsizei count, GLenu
 	h = s9_p1607_fnv_u32(h, (uint32_t)mode);
 	h = s9_p1607_fnv_u32(h, (uint32_t)count);
 	h = s9_p1607_fnv_u32(h, (uint32_t)e->program);
-	h = s9_p1607_fnv_u32(h, (uint32_t)e->framebuffer);
-	h = s9_p1607_fnv_u32(h, (uint32_t)e->colour);
+	struct image *tgt = (e->framebuffer != 0 && e->colour != 0 && e->image_count != 0) ?
+	    image_of(e, e->colour) : NULL;
+	h = s9_p1607_hash_render_target(h, (uint32_t)e->framebuffer, (uint32_t)e->colour,
+	    tgt != NULL, tgt != NULL && tgt->target,
+	    tgt != NULL ? IOSurfaceGetID(tgt->surface) : 0u,
+	    tgt != NULL ? (uint32_t)tgt->width : 0u,
+	    tgt != NULL ? (uint32_t)tgt->height : 0u,
+	    tgt != NULL && tgt->invert);
 	h = s9_p1607_fnv_u32(h, (uint32_t)e->unclear);
 	if (e->unclear) {
 		h = s9_p1607_fnv_u32(h, (uint32_t)e->unclear_boxed);
@@ -5366,23 +5373,17 @@ p1607_record_draw(struct eagl *e, GLenum mode, GLint first, GLsizei count, GLenu
 	uint32_t tex0 = e->bound[0], sid0 = 0, pixfmt0 = 0, w0 = 0, h0 = 0;
 	for (unsigned u = 0; u < 4; u++) {
 		GLuint tex = e->bound[u];
-		h = s9_p1607_fnv_u32(h, (uint32_t)tex);
-		if (tex != 0 && e->image_count != 0) {
-			struct image *im = image_of(e, tex);
-			if (im != NULL) {
-				uint32_t sid = IOSurfaceGetID(im->surface);
-				h = s9_p1607_fnv_u32(h, sid);
-				h = s9_p1607_fnv_u32(h, im->seed);
-				h = s9_p1607_fnv_u32(h, im->plane);
-				h = s9_p1607_fnv_u32(h, (uint32_t)im->width);
-				h = s9_p1607_fnv_u32(h, (uint32_t)im->height);
-				if (u == 0) {
-					sid0 = sid;
-					pixfmt0 = (uint32_t)IOSurfaceGetPixelFormat(im->surface);
-					w0 = (uint32_t)im->width;
-					h0 = (uint32_t)im->height;
-				}
-			}
+		struct image *im = (tex != 0 && e->image_count != 0) ? image_of(e, tex) : NULL;
+		uint32_t sid = im != NULL ? IOSurfaceGetID(im->surface) : 0u;
+		h = s9_p1607_hash_bound_tex(h, (uint32_t)tex, im != NULL, sid,
+		    im != NULL ? im->seed : 0u, im != NULL ? im->plane : 0u,
+		    im != NULL ? (uint32_t)im->width : 0u,
+		    im != NULL ? (uint32_t)im->height : 0u);
+		if (u == 0 && im != NULL) {
+			sid0 = sid;
+			pixfmt0 = (uint32_t)IOSurfaceGetPixelFormat(im->surface);
+			w0 = (uint32_t)im->width;
+			h0 = (uint32_t)im->height;
 		}
 	}
 	if (e->p1607_mat_valid) {

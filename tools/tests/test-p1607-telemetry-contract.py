@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract test for P1607-v1 telemetry-only build (strictly identical kernel to #57)."""
+"""Contract test for P1607-v2 telemetry-only build (strictly identical kernel to #57)."""
 import pathlib
 import subprocess
 import unittest
@@ -17,6 +17,10 @@ class TestP1607TelemetryContract(unittest.TestCase):
         hdr = read("userland/src/s9_p1607_gl_diag.h")
         eagl = read("userland/src/eagl.c")
         for tok in (
+            "s9_p1607_hash_render_target(",
+            "s9_p1607_hash_bound_tex(",
+            "P1607_RT_DISPLAY_SWAPCHAIN",
+            "P1607_RT_OFFSCREEN_SURF",
             "s9_p1607_is_video_surface(",
             "s9_p1607_note_upload(",
             "s9_p1607_note_draw(",
@@ -27,9 +31,13 @@ class TestP1607TelemetryContract(unittest.TestCase):
         for tok in (
             '#include "s9_p1607_gl_diag.h"',
             "p1607_record_draw(",
+            "s9_p1607_hash_render_target(",
+            "s9_p1607_hash_bound_tex(",
             "s9_p1607_note_upload(",
             "s9_p1607_finish_frame(",
             "p1607-gl-cls:",
+            "smax=%u",
+            "sseed=%u",
             "p1607-gl-draw:",
         ):
             self.assertIn(tok, eagl)
@@ -40,7 +48,19 @@ class TestP1607TelemetryContract(unittest.TestCase):
         aud = read("userland/src/audio_plugin.c")
         for tok in ('!strcmp(n,"mediaserverd")', '!strcmp(n,"backboardd")', "p1607_media_threads(", "p1607-media-thr:"):
             self.assertIn(tok, cpu)
-        for tok in ("p1607_self_tid_and_cpu_us(", "p1607_media_pc_sample(", "p1607-mfc:", "p1607-media-pc:"):
+        for tok in (
+            "p1607_self_tid_and_cpu_us(",
+            "p1607_self_cpu_us(",
+            "p1607_media_pc_sample(",
+            "p1607-mfc:",
+            "cp_frm=%u",
+            "cp_rows=%llu",
+            "cp_kb=%llu",
+            "io_w=%llu",
+            "io_wait=%llu",
+            "io_c=%llu",
+            "p1607-media-pc:",
+        ):
             self.assertIn(tok, mfc)
         self.assertNotIn("thread_suspend(", mfc)
         for tok in ("p1607_aud_sample_self(", "p1607-audio:"):
