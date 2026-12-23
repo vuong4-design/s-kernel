@@ -194,6 +194,8 @@ extern uint32_t hakios_p1605_gic_v2_target_for_phys(uint32_t phys_id);
 extern uint32_t psci_smp_hvc;
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4]);
+extern int hakios_p1606_mif_set(uint32_t khz);
+extern int hakios_p1606_int_set(uint32_t khz);
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -1999,10 +2001,8 @@ p1606_bus_restore_locked(unsigned reason)
 		return;
 	}
 	int e_fsys = 0, e_int = 0;
-	if (p1594_bus_st.fsys0_khz != P1594_FSYS0_AWAKE_KHZ)
-		e_fsys = hakios_acpm_dvfs_set(6u, P1594_FSYS0_AWAKE_KHZ);
 	if (p1594_bus_st.int_khz != P1594_INT_AWAKE_KHZ)
-		e_int = hakios_acpm_dvfs_set(1u, P1594_INT_AWAKE_KHZ);
+		e_int = hakios_p1606_int_set(P1594_INT_AWAKE_KHZ);
 	if (e_int == 0) {
 		p1594_bus_st.int_khz = P1594_INT_AWAKE_KHZ;
 		p1595_mif_restore_locked();
@@ -2063,7 +2063,7 @@ p1606_bus_enter_locked(void)
 		if (__atomic_load_n(&p1606_bus_wake_req, __ATOMIC_ACQUIRE) != 0u) {
 			p1606_bus_restore_locked(5u); return;
 		}
-		int em = hakios_p1595_mif_set(next);
+		int em = hakios_p1606_mif_set(next);
 		if (em != 0) {
 			p1595_mif_st.set_err = em;
 			p1595_mif_st.fault = true;
@@ -2077,16 +2077,15 @@ p1606_bus_enter_locked(void)
 		p1595_mif_st.mif_khz = cur;
 		p1606_bus_st.mif_khz = cur;
 	}
-	int e_int = hakios_acpm_dvfs_set(1u, P1606_BUS_INT_KHZ);
+	int e_int = hakios_p1606_int_set(P1606_BUS_INT_KHZ);
 	if (e_int == 0) {
 		p1594_bus_st.int_khz = P1606_BUS_INT_KHZ;
 		p1606_bus_st.int_khz = P1606_BUS_INT_KHZ;
 	}
 	/* Keep FSYS0 untouched at 336 MHz (P1606_BUS_FSYS0_KHZ == P1594_FSYS0_AWAKE_KHZ)
 	 * so routine UFS I/O and 5 s var-flush run safely without waking P1606-B. */
-	int e_fsys = (e_int == 0 && (uint32_t)P1606_BUS_FSYS0_KHZ != P1594_FSYS0_AWAKE_KHZ)
-	    ? hakios_acpm_dvfs_set(6u, P1606_BUS_FSYS0_KHZ) : 0;
-	if (e_int == 0 && e_fsys == 0) {
+	int e_fsys = 0;
+	if (e_int == 0) {
 		p1594_bus_st.fsys0_khz = P1606_BUS_FSYS0_KHZ;
 		p1606_bus_st.fsys0_khz = P1606_BUS_FSYS0_KHZ;
 	}

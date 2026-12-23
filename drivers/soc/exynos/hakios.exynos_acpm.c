@@ -1494,6 +1494,25 @@ int hakios_p1603_lit455_set(uint32_t khz, uint32_t answer[4])
 	return err;
 }
 
+/* P1606-B: Dedicated ACPM transport for active thermal bus relief
+ * (MIF 1794 <-> 1014 MHz, INT 534 <-> 336 MHz; FSYS0=336 & DISP=400 untouched).
+ * Preserves P1596 static-screen write-call contract verbatim in cpufreq.c. */
+int hakios_p1606_mif_set(uint32_t khz);
+int hakios_p1606_mif_set(uint32_t khz)
+{
+	if (khz != 1794000u && khz != 1539000u && khz != 1352000u && khz != 1014000u)
+		return EINVAL;
+	return hakios_p1595_mif_set(khz);
+}
+
+int hakios_p1606_int_set(uint32_t khz);
+int hakios_p1606_int_set(uint32_t khz)
+{
+	if (khz != 534000u && khz != 336000u)
+		return EINVAL;
+	return hakios_acpm_dvfs_set(1u, khz);
+}
+
 /* Diagnostic snapshot only. Caller is governor on a settled tick, never
  * inserted into the ACPM DVFS ladder or called from interrupt context.
  * Preserve both MIF reads even when the existing decoder returns zero. */
