@@ -236,6 +236,11 @@ struct hakios_p1605_core_state {
     uint32_t wake_irq_last;
     uint32_t wake_intid[4];
     uint32_t wake_intid_cnt[4];
+    uint32_t timer_mig_ok;
+    uint32_t timer_mig_moved;
+    uint32_t timer_mig_early;
+    uint32_t timer_mig_local;
+    uint32_t timer_mig_empty;
 } __attribute__((aligned(64)));
 
 _Static_assert((sizeof(struct hakios_p1605_core_state) % 64u) == 0u,
@@ -393,6 +398,27 @@ p1605_record_wake_irq(struct hakios_p1605_core_state *cs, uint32_t intid)
     }
 }
 
+/* P1605-v12: Record timer_queue_migrate() outcome on an armed BIG core
+ * before C2 entry so PPI 27 timer-wakeup elimination is observable live.
+ * >0: migrated N timers to master_cpu; 0: local deadline earlier than
+ * master_cpu; -3: TIMER_CALL_LOCAL present; -1/-2/-4: queue empty/skip. */
+static inline void
+p1605_record_timer_mig(struct hakios_p1605_core_state *cs, int mig_rc)
+{
+    if (cs == NULL)
+        return;
+    if (mig_rc > 0) {
+        cs->timer_mig_ok++;
+        cs->timer_mig_moved += (uint32_t)mig_rc;
+    } else if (mig_rc == 0) {
+        cs->timer_mig_early++;
+    } else if (mig_rc == -3) {
+        cs->timer_mig_local++;
+    } else {
+        cs->timer_mig_empty++;
+    }
+}
+
 /* P1606-B (Optimization B): Active thermal bus relief for warm non-touch
  * sustained workloads (e.g. Safari YouTube video playback at >=75 C / L2+).
  * Steps MIF 1794 -> 1014 MHz (600 mV, 16.2 GB/s) and INT 534 -> 336 MHz
@@ -406,7 +432,9 @@ enum {
     P1606_BUS_FSYS0_KHZ = 336000u,
     P1606_BUS_DISP_KHZ = 400000u,
     P1606_BUS_QUIET_WINDOWS = 2u,
-    P1606_BUS_LOG_LIMIT = 8u
+    P1606_BUS_LOG_LIMIT = 8u,
+    P1606_BIG_CAP_L2_KHZ = 858000u, /* active thermal non-touch BIG cap at L2 (75..79 C) */
+    P1606_BIG_CAP_L3_KHZ = 741000u  /* active thermal non-touch BIG cap at L3 (80..84 C) */
 };
 
 struct p1606_active_bus_state {
@@ -452,6 +480,24 @@ p1606_active_bus_eval(struct p1606_active_bus_state *st, bool eligible, bool for
     if (st->quiet_windows < (uint32_t)P1606_BUS_QUIET_WINDOWS)
         st->quiet_windows++;
     return (st->quiet_windows >= (uint32_t)P1606_BUS_QUIET_WINDOWS) ? 1u : 0u;
+}
+
+/* P1606-C: Active thermal non-touch BIG frequency ceiling paired with
+ * P1606-B. Lowers BIG ceiling from 1066->858 MHz at L2 (75..79 C, proven
+ * smooth for 24 fps video in CI #53) and 858->741 MHz at L3 (80..84 C)
+ * while P1606-B is scaled with no touch; lifts immediately on any touch
+ * or wake request, and leaves L4 (650 MHz) strictly to P1592. */
+static inline uint32_t
+p1606_active_big_cap_khz(bool bus_active, unsigned therm_level,
+    uint32_t fingers, bool touch_held, bool wake_req)
+{
+    if (!bus_active || wake_req || fingers != 0u || touch_held)
+        return 0u;
+    if (therm_level == 2u)
+        return (uint32_t)P1606_BIG_CAP_L2_KHZ;
+    if (therm_level == 3u)
+        return (uint32_t)P1606_BIG_CAP_L3_KHZ;
+    return 0u;
 }
 
 static inline uint32_t

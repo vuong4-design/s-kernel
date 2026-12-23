@@ -1058,6 +1058,22 @@ cpu_idle(void)
 			cs->phys_id = cpu_data_ptr->cpu_phys_id;
 			cs->reset_handler = rh;
 			cs->reset_match = (rh == rpa) ? 1u : 0u;
+			/* P1605-v12: Migrate non-local timers from a soft-parked BIG core
+			 * to BootCpuData (LITTLE0) before C2 admission so stale per-CPU
+			 * timers (PPI 27) do not repeatedly wake BIG2 out of PSCI C2. */
+			if (cpu_data_ptr != &BootCpuData &&
+			    cpu_data_ptr->rtclock_timer.deadline != EndOfAllTime &&
+			    !cpu_interrupt_is_pending()) {
+				int p1605_mig = timer_queue_migrate(&cpu_data_ptr->rtclock_timer.queue,
+				    &BootCpuData.rtclock_timer.queue);
+				p1605_record_timer_mig(cs, p1605_mig);
+				if (p1605_mig > 0) {
+					cpu_data_ptr->rtclock_timer.deadline = EndOfAllTime;
+					timer_resync_deadlines();
+					(void)SetIdlePop();
+					p1605_now = mach_absolute_time();
+				}
+			}
 			if (p1605_big_c2_admit(true, p12_id, cpu_data_ptr->cpu_phys_id,
 			    false, __atomic_load_n(&hakios_p1605_3b2.mmio_ready, __ATOMIC_ACQUIRE) != 0u,
 			    cpu_interrupt_is_pending(), cs->attempts, P1605_TRIAL_LIMIT,

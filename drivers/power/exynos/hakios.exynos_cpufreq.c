@@ -517,6 +517,7 @@ SYSCTL_PROC(_kern_hakios,OID_AUTO,p9_wake_guard,
 #include "hakios.p4_cpu_lab.h" /* P4: scheduler-idle and frame cadence, read-only */
 #include "hakios.p6_lab.h" /* P6: integrated opt-in wake-proxy and policy shadow */
 #include "hakios.p7_cpu_lab.h" /* P7: ring-buffered base CPU idle/wake audit */
+static bool touch_held(uint64_t now);
 static bool interactive(uint64_t now);
 static uint32_t ceiling_now(struct cluster *c); /* P8 uses the real post-thermal ceiling */
 #include "hakios.p8_unified_lab.h" /* P8: 512-row, 10-group passive timeline */
@@ -1514,15 +1515,22 @@ p1605_3b2_tick(void)
                 if ((c0->wake_irq_sgi + c0->wake_irq_ppi + c0->wake_irq_spi +
                      c1->wake_irq_sgi + c1->wake_irq_ppi + c1->wake_irq_spi +
                      c2->wake_irq_sgi + c2->wake_irq_ppi + c2->wake_irq_spi +
-                     c3->wake_irq_sgi + c3->wake_irq_ppi + c3->wake_irq_spi) > 0u) {
-                    say("p1605-3b2-wakeirq: b0=%u/%u/%u b1=%u/%u/%u b2=%u/%u/%u(%u:%u,%u:%u,%u:%u,%u:%u) b3=%u/%u/%u(%u:%u,%u:%u)\n",
+                     c3->wake_irq_sgi + c3->wake_irq_ppi + c3->wake_irq_spi +
+                     c0->timer_mig_ok + c1->timer_mig_ok + c2->timer_mig_ok + c3->timer_mig_ok) > 0u) {
+                    say("p1605-3b2-wakeirq: b0=%u/%u/%u b1=%u/%u/%u b2=%u/%u/%u(%u:%u,%u:%u,%u:%u,%u:%u) b3=%u/%u/%u(%u:%u,%u:%u) mig=%u/%u/%u/%u/%u b2mig=%u/%u/%u/%u\n",
                         c0->wake_irq_sgi, c0->wake_irq_ppi, c0->wake_irq_spi,
                         c1->wake_irq_sgi, c1->wake_irq_ppi, c1->wake_irq_spi,
                         c2->wake_irq_sgi, c2->wake_irq_ppi, c2->wake_irq_spi,
                         c2->wake_intid[0], c2->wake_intid_cnt[0], c2->wake_intid[1], c2->wake_intid_cnt[1],
                         c2->wake_intid[2], c2->wake_intid_cnt[2], c2->wake_intid[3], c2->wake_intid_cnt[3],
                         c3->wake_irq_sgi, c3->wake_irq_ppi, c3->wake_irq_spi,
-                        c3->wake_intid[0], c3->wake_intid_cnt[0], c3->wake_intid[1], c3->wake_intid_cnt[1]);
+                        c3->wake_intid[0], c3->wake_intid_cnt[0], c3->wake_intid[1], c3->wake_intid_cnt[1],
+                        c0->timer_mig_ok + c1->timer_mig_ok + c2->timer_mig_ok + c3->timer_mig_ok,
+                        c0->timer_mig_moved + c1->timer_mig_moved + c2->timer_mig_moved + c3->timer_mig_moved,
+                        c0->timer_mig_early + c1->timer_mig_early + c2->timer_mig_early + c3->timer_mig_early,
+                        c0->timer_mig_local + c1->timer_mig_local + c2->timer_mig_local + c3->timer_mig_local,
+                        c0->timer_mig_empty + c1->timer_mig_empty + c2->timer_mig_empty + c3->timer_mig_empty,
+                        c2->timer_mig_ok, c2->timer_mig_moved, c2->timer_mig_early, c2->timer_mig_local);
                 }
             }
         }
@@ -1617,7 +1625,14 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
     uint64_t fv = 0, fesr = 0, felr = 0, ffar = 0, fsrc = 0;
     hakios_p1605_fault_read(&fv, &fesr, &felr, &ffar, &fsrc);
     char out[1024];
-    snprintf(out,sizeof(out),"version=11 armed=0x%x done=%u tripped=%u trip_slot=%u pin_lit=%u rec=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u abt=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu bus1606=%u(%u/%u/%u,e=%u,w=%u,f=%u)",
+    uint32_t mig_ok = 0u, mig_mv = 0u, mig_ea = 0u, mig_lo = 0u;
+    for (uint32_t s = 0u; s < P1605_BIG_CORES; s++) {
+        mig_ok += hakios_p1605_3b2.cores[s].timer_mig_ok;
+        mig_mv += hakios_p1605_3b2.cores[s].timer_mig_moved;
+        mig_ea += hakios_p1605_3b2.cores[s].timer_mig_early;
+        mig_lo += hakios_p1605_3b2.cores[s].timer_mig_local;
+    }
+    snprintf(out,sizeof(out),"version=12 armed=0x%x done=%u tripped=%u trip_slot=%u pin_lit=%u rec=%u in_mask=0x%x att=%u(%u/%u/%u/%u) rok=%u iok=%u abt=%u err=%u to=%u nat=%u tmr=%u unp=%u rty=%u pmu4=%u/%u off4=%u/%u noncpu=0x%x c2_ms=%llu/%llu/%llu/%llu tramp_src=%u tramp_err=%u corrupt=%u tramp_pa=0x%llx thits=%llu/%llu/%llu/%llu trace_mask=0x%x fault=%llu bus1606=%u(%u/%u/%u,e=%u,w=%u,f=%u) mig=%u/%u/%u/%u",
         __atomic_load_n(&hakios_p1605_3b2.armed,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.done,__ATOMIC_ACQUIRE),
         __atomic_load_n(&hakios_p1605_3b2.tripped,__ATOMIC_ACQUIRE),
@@ -1636,7 +1651,8 @@ static int p1605_psci3b2_sysctl(__unused struct sysctl_oid *o,__unused void *a,_
         tr.stage_mask, (unsigned long long)fv,
         __atomic_load_n(&p1606_bus_active, __ATOMIC_ACQUIRE),
         p1606_bus_st.mif_khz, p1606_bus_st.int_khz, p1606_bus_st.fsys0_khz,
-        p1606_bus_st.enters, p1606_bus_st.wakes, (unsigned)p1606_bus_st.fault);
+        p1606_bus_st.enters, p1606_bus_st.wakes, (unsigned)p1606_bus_st.fault,
+        mig_ok, mig_mv, mig_ea, mig_lo);
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1605_psci3b2,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1605_psci3b2_sysctl,"A","P1605 Phase 3B-2 BIG0..BIG3 core-only C2 powerdown and warm-reset resume stats");
@@ -2099,9 +2115,11 @@ p1606_bus_enter_locked(void)
 	p1606_bus_st.scaled = true;
 	p1606_bus_st.enters++;
 	if (p1606_bus_st.enters <= (uint32_t)P1606_BUS_LOG_LIMIT)
-		say("p1606-bus: entered active thermal DVFS mif=%u int=%u fsys0=%u disp=%u therm=L%u enters=%u\n",
+		say("p1606-bus: entered active thermal DVFS mif=%u int=%u fsys0=%u disp=%u big_cap=%u therm=L%u enters=%u\n",
 		    p1606_bus_st.mif_khz, p1606_bus_st.int_khz, p1606_bus_st.fsys0_khz,
-		    (uint32_t)P1606_BUS_DISP_KHZ, p1592_therm.level, p1606_bus_st.enters);
+		    (uint32_t)P1606_BUS_DISP_KHZ,
+		    p1606_active_big_cap_khz(true, p1592_therm.level, 0u, false, false),
+		    p1592_therm.level, p1606_bus_st.enters);
 	p1594_bus_publish_locked();
 	if (__atomic_load_n(&p1606_bus_wake_req, __ATOMIC_ACQUIRE) != 0u)
 		p1606_bus_restore_locked(5u);
@@ -2712,6 +2730,15 @@ ceiling_now(struct cluster *c)
         unsigned p92_lvl=__atomic_load_n(&p1592_pub_lvl,__ATOMIC_RELAXED);
         uint32_t p92_cap=c==&clusters[1]?p1592_therm_big_cap_khz(p92_lvl):p1592_therm_lit_cap_khz(p92_lvl);
         if(p92_cap)max=MIN(max,p92_cap);
+        if(p1603_on && c==&clusters[1]){
+            uint32_t p06_big_cap=p1606_active_big_cap_khz(
+                __atomic_load_n(&p1606_bus_active,__ATOMIC_ACQUIRE)!=0u,
+                p92_lvl,
+                __atomic_load_n(&fingers,__ATOMIC_ACQUIRE),
+                touch_held(mach_absolute_time()),
+                __atomic_load_n(&p1606_bus_wake_req,__ATOMIC_ACQUIRE)!=0u);
+            if(p06_big_cap && max>p06_big_cap)max=p06_big_cap;
+        }
         if(p1593_on && gov_policy==2){
             uint64_t now93=mach_absolute_time(), up94_ns=0;
             absolutetime_to_nanoseconds(now93,&up94_ns);

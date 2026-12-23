@@ -340,6 +340,30 @@ int main(void) {
     bs.fault = true;
     assert(p1606_active_bus_eval(&bs, true, false) == 0u);
 
+    /* P1605-v12: BIG C2 pre-entry timer migration telemetry */
+    struct hakios_p1605_core_state cs_mig = {0};
+    p1605_record_timer_mig(NULL, 1);
+    p1605_record_timer_mig(&cs_mig, 3);
+    p1605_record_timer_mig(&cs_mig, 1);
+    p1605_record_timer_mig(&cs_mig, 0);
+    p1605_record_timer_mig(&cs_mig, -3);
+    p1605_record_timer_mig(&cs_mig, -1);
+    p1605_record_timer_mig(&cs_mig, -2);
+    assert(cs_mig.timer_mig_ok == 2u && cs_mig.timer_mig_moved == 4u);
+    assert(cs_mig.timer_mig_early == 1u && cs_mig.timer_mig_local == 1u);
+    assert(cs_mig.timer_mig_empty == 2u);
+
+    /* P1606-C: Active thermal non-touch BIG frequency ceiling paired with P1606-B */
+    assert(P1606_BIG_CAP_L2_KHZ == 858000u && P1606_BIG_CAP_L3_KHZ == 741000u);
+    assert(p1606_active_big_cap_khz(false, 2u, 0u, false, false) == 0u);
+    assert(p1606_active_big_cap_khz(true, 1u, 0u, false, false) == 0u);
+    assert(p1606_active_big_cap_khz(true, 2u, 0u, false, false) == 858000u);
+    assert(p1606_active_big_cap_khz(true, 3u, 0u, false, false) == 741000u);
+    assert(p1606_active_big_cap_khz(true, 4u, 0u, false, false) == 0u); /* L4 stays 650 MHz */
+    assert(p1606_active_big_cap_khz(true, 2u, 1u, false, false) == 0u); /* finger lifts cap */
+    assert(p1606_active_big_cap_khz(true, 2u, 0u, true, false) == 0u);  /* touch_held lifts cap */
+    assert(p1606_active_big_cap_khz(true, 2u, 0u, false, true) == 0u);  /* wake_req lifts cap */
+
     printf("PASS test_s9_p1605_psci3b2\n");
     return 0;
 }
