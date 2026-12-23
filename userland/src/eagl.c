@@ -92,6 +92,7 @@
 #include "s9_gl_cost.h"       /* opt-in glcost=1: time/count EAGL slot calls, no GL changes */
 #include "s9_p122_frame_diag.h" /* P12.2 runtime profile histograms, 60-frame bounded */
 #include "s9_p1279_gl.h"
+#include "s9_p1607_gl_diag.h"
 #include "s9_p1543_wake.h"
 #include "s9_p12711_fallback.h"
 #include "s9_g2_bind.h"       /* opt-in g2_bind=1: skip proven redundant native texture binds */
@@ -366,6 +367,10 @@ struct eagl {
 	struct s9_gl_cost glcost;               /* grouped GL slot timings; reset every 60 frames */
 	struct s9_p122_frame_window p122_window;
     struct s9_p1279_gl p1279;
+    struct s9_p1607_gl_diag p1607;
+    GLfloat p1607_mat[16];
+    uint32_t p1607_mat_meta;
+    uint8_t p1607_mat_valid, p1607_upload_src;
     struct s9_p1543_wake p1543;
     uint64_t p11_poll_us,p1539_policy_shared,p1539_policy_reads;
     uint64_t p1542_policy_local,p1542_policy_contended,p1542_policy_expired,p1542_policy_ineligible,p1542_policy_failed;
@@ -1776,6 +1781,13 @@ surface_to_texture(struct eagl *e, struct image *image)
         (unsigned long long)p1564_elapsed,(unsigned long long)unlock70,(unsigned)shadow_copy70,unpack_buffer,(unsigned)(image->mirror!=0),(unsigned)image->wrapped);
     if(p1279_gl_on && image->seed!=seed)image->p12710_baseline_stale=true;
 	image->seed = seed;
+	if (p1279_gl_on) {
+		s9_p1607_note_upload(&e->p1607, IOSurfaceGetID(surface),
+		    (uint32_t)IOSurfaceGetPixelFormat(surface),
+		    (uint32_t)IOSurfaceGetPlaneCount(surface),
+		    (uint32_t)image->width, (uint32_t)image->height,
+		    (uint64_t)(row * (size_t)image->height), e->p1607_upload_src);
+	}
 	e->uploads++;
 	e->upload_bytes += row * (size_t)image->height;
 }
@@ -3049,6 +3061,7 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
             }else e->p1279.p13_stage_invalid++;
             s9_p1279_frame(&e->p1279,after,wall,e->attaching,e->uploads,
                 cpu_valid && cpu<=paired_wall, cpu,paired_wall);
+            s9_p1607_finish_frame(&e->p1607,e->draws,e->triangles,e->clears,e->uploads);
             p1543_gl_end(e,after);
             if(s9_p1279_report_due(&e->p1279,after)){
                 struct s9_p1279_gl *p=&e->p1279;
@@ -3107,6 +3120,29 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
                     top->p12710_hash_bytes=0;
                 }
                 for(unsigned j=0;j<e->image_count;j++){e->images[j].p12710_hash_bytes=0;e->images[j].p12710_hash_us=0;e->images[j].p12710_hash_n=0;}
+                {
+                    struct s9_p1607_gl_diag *g7=&e->p1607;
+                    say("p1607-gl-cls: ctx=%p frames=%u vid=%u(s1=%u,s2=%u,dup=%u,same=%u,ui=%u,att=%u,bnd=%u) ui_only=%u(att=%u,bnd=%u,kb=%llu) z_rep=%u z_chg=%u(first=%u,dc=%u) draws=%u..%u(d18=%u,d19=%u,doth=%u) zmask=0x%x\n",
+                        (void*)e,g7->frames,g7->vid_frames,g7->vid_1sid_frames,g7->vid_2plus_sid_frames,
+                        g7->vid_dup_upload_frames,g7->vid_same_prev_sid_frames,g7->vid_plus_ui_frames,
+                        g7->vid_att_uploads,g7->vid_bnd_uploads,g7->ui_only_frames,g7->ui_att_uploads,
+                        g7->ui_bnd_uploads,(unsigned long long)(g7->ui_bytes>>10),
+                        g7->zero_repeat_frames,g7->zero_change_frames,g7->zero_first_frames,
+                        g7->zero_drawcnt_chg_frames,g7->draws_min,g7->draws_max,g7->draws_eq18,
+                        g7->draws_eq19,g7->draws_other,g7->zero_diff_or_mask);
+                    if(g7->zchg_sample.valid || g7->d19_sample.valid || g7->ui_last_sid){
+                        say("p1607-gl-draw: ctx=%p zchg_idx=%u(v=%u,p=%u,t=%u,sid=%u,fmt=%08x,%ux%u,tri=%u) d19=(v=%u,p=%u,t=%u,sid=%u,fmt=%08x,%ux%u,tri=%u) ui_last=(sid=%u,fmt=%08x,%ux%u)\n",
+                            (void*)e,g7->zchg_sample_idx,(unsigned)g7->zchg_sample.valid,
+                            g7->zchg_sample.prog,g7->zchg_sample.tex0,g7->zchg_sample.sid0,
+                            g7->zchg_sample.pixfmt0,(unsigned)g7->zchg_sample.w0,(unsigned)g7->zchg_sample.h0,
+                            (unsigned)g7->zchg_sample.tris,(unsigned)g7->d19_sample.valid,
+                            g7->d19_sample.prog,g7->d19_sample.tex0,g7->d19_sample.sid0,
+                            g7->d19_sample.pixfmt0,(unsigned)g7->d19_sample.w0,(unsigned)g7->d19_sample.h0,
+                            (unsigned)g7->d19_sample.tris,g7->ui_last_sid,g7->ui_last_fmt,
+                            (unsigned)g7->ui_last_w,(unsigned)g7->ui_last_h);
+                    }
+                    s9_p1607_reset_window(g7);
+                }
                 p1524_gl_flush(e,"periodic");
                 s9_p1279_reset(p,after);
             }
@@ -3292,6 +3328,7 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
 	e->last_draws = e->draws;
 	e->calls = e->draws = e->triangles = e->uploads = e->clears = 0;
 	e->upload_bytes = e->attaching = e->flushing = 0;
+	e->p1607_mat_valid = 0;
 }
 
 #ifndef GL_BLEND
@@ -3439,7 +3476,9 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 			if (path_sample) { e->diag.bind_check_us += now_us() - checked_at; e->diag.bind_checks++; }
 			if (dirty) {
 				uint64_t filled_at = path_sample ? now_us() : 0;
+				e->p1607_upload_src = P1607_UPLOAD_SRC_BIND;
 				surface_to_texture(e, image);
+				e->p1607_upload_src = P1607_UPLOAD_SRC_ATTACH;
 				if (path_sample) { e->diag.bind_upload_us += now_us() - filled_at; e->diag.bind_dirty++; }
 				e->image_counts.refills++;
 				e->image_counts.refill_bytes += IOSurfaceGetBytesPerRow(image->surface) * (size_t)image->height;
@@ -5307,6 +5346,83 @@ my_glActiveTexture(void *context, GLenum unit)
 }
 
 static void
+p1607_record_draw(struct eagl *e, GLenum mode, GLint first, GLsizei count, GLenum type, const void *indices, uint32_t tris)
+{
+	if (!p1279_gl_on || e->draws == 0) {
+		return;
+	}
+	uint64_t h = s9_p1607_fnv_init();
+	h = s9_p1607_fnv_u32(h, (uint32_t)mode);
+	h = s9_p1607_fnv_u32(h, (uint32_t)count);
+	h = s9_p1607_fnv_u32(h, (uint32_t)e->program);
+	h = s9_p1607_fnv_u32(h, (uint32_t)e->framebuffer);
+	h = s9_p1607_fnv_u32(h, (uint32_t)e->colour);
+	h = s9_p1607_fnv_u32(h, (uint32_t)e->unclear);
+	if (e->unclear) {
+		h = s9_p1607_fnv_u32(h, (uint32_t)e->unclear_boxed);
+		h = s9_p1607_fnv_bytes(h, e->unclear_box, sizeof(e->unclear_box));
+		h = s9_p1607_fnv_bytes(h, e->unclear_colour, sizeof(e->unclear_colour));
+	}
+	uint32_t tex0 = e->bound[0], sid0 = 0, pixfmt0 = 0, w0 = 0, h0 = 0;
+	for (unsigned u = 0; u < 4; u++) {
+		GLuint tex = e->bound[u];
+		h = s9_p1607_fnv_u32(h, (uint32_t)tex);
+		if (tex != 0 && e->image_count != 0) {
+			struct image *im = image_of(e, tex);
+			if (im != NULL) {
+				uint32_t sid = IOSurfaceGetID(im->surface);
+				h = s9_p1607_fnv_u32(h, sid);
+				h = s9_p1607_fnv_u32(h, im->seed);
+				h = s9_p1607_fnv_u32(h, im->plane);
+				h = s9_p1607_fnv_u32(h, (uint32_t)im->width);
+				h = s9_p1607_fnv_u32(h, (uint32_t)im->height);
+				if (u == 0) {
+					sid0 = sid;
+					pixfmt0 = (uint32_t)IOSurfaceGetPixelFormat(im->surface);
+					w0 = (uint32_t)im->width;
+					h0 = (uint32_t)im->height;
+				}
+			}
+		}
+	}
+	if (e->p1607_mat_valid) {
+		h = s9_p1607_fnv_u32(h, e->p1607_mat_meta);
+		h = s9_p1607_fnv_bytes(h, e->p1607_mat, sizeof(e->p1607_mat));
+	}
+	if (count > 0 && count <= 64 && first >= 0 &&
+	    (indices == NULL || ((uintptr_t)indices >= 0x100000000ull &&
+	    (type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_BYTE || type == 0x1405u)))) {
+		GLsizei lim = count < 6 ? count : 6;
+		for (unsigned a = 0; a < 3; a++) {
+			const uint8_t *base = (const uint8_t *)e->arrays[a].pointer;
+			GLint sz = e->arrays[a].size;
+			GLenum atype = e->arrays[a].type;
+			GLsizei stride = e->arrays[a].stride;
+			if ((uintptr_t)base < 0x100000000ull || sz < 1 || sz > 4 || stride < 0 || stride > 256) {
+				continue;
+			}
+			size_t comp = atype == GL_FLOAT ? 4u : atype == GL_HALF_FLOAT ? 2u : atype == GL_UNSIGNED_BYTE ? 1u : 0u;
+			if (comp == 0u) {
+				continue;
+			}
+			size_t step = stride ? (size_t)stride : (size_t)sz * comp;
+			size_t vbytes = (size_t)sz * comp;
+			for (GLsizei i = 0; i < lim; i++) {
+				unsigned v = indices == NULL ? (unsigned)(first + i) :
+				    type == GL_UNSIGNED_SHORT ? (unsigned)((const uint16_t *)indices)[i] :
+				    type == GL_UNSIGNED_BYTE ? (unsigned)((const uint8_t *)indices)[i] :
+				    ((const uint32_t *)indices)[i];
+				if (v >= 256u) {
+					break;
+				}
+				h = s9_p1607_fnv_bytes(h, base + (size_t)v * step, vbytes);
+			}
+		}
+	}
+	s9_p1607_note_draw(&e->p1607, e->draws - 1u, h, (uint32_t)e->program, (uint32_t)tex0, sid0, pixfmt0, w0, h0, tris);
+}
+
+static void
 my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value)
 {
 	struct eagl *e = context;
@@ -5317,6 +5433,11 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
+	if (p1279_gl_on && value != NULL && count >= 1) {
+		memcpy(e->p1607_mat, value, sizeof(e->p1607_mat));
+		e->p1607_mat_meta = ((uint32_t)(location & 0xffff) << 16) | ((uint32_t)(transpose ? 1u : 0u) << 8) | (uint32_t)(count & 0xff);
+		e->p1607_mat_valid = 1u;
+	}
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
 }
@@ -5353,8 +5474,10 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
     uint64_t p14_begin=p14_sample?now_us():0,p14_native=0;
 	drawing(e);
 	count_spans(e, mode, count);
+	unsigned tris7 = triangles_of(mode, count);
 	e->draws++;
-	e->triangles += triangles_of(mode, count);
+	e->triangles += tris7;
+	p1607_record_draw(e, mode, first, count, 0, NULL, tris7);
 	if (eagl_tracing) {
 		eagl_trace("glDrawArrays(%#x, %d, %d)\n", mode, first, count);
 		trace_draw(e, 0, NULL, first, count);
@@ -5401,8 +5524,10 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	uint64_t draw_began = draw_sample ? now_us() : 0, draw_native = 0;
 	drawing(e);
 	count_spans(e, mode, count);
+	unsigned tris7 = triangles_of(mode, count);
 	e->draws++;
-	e->triangles += triangles_of(mode, count);
+	e->triangles += tris7;
+	p1607_record_draw(e, mode, 0, count, type, indices, tris7);
 	if (eagl_tracing) {
 		eagl_trace("glDrawElements(%#x, %d, %#x, %p)\n", mode, count, type, indices);
 		trace_draw(e, type, indices, 0, count);

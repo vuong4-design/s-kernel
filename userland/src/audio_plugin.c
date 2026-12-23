@@ -65,8 +65,10 @@
 #include <fcntl.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -957,6 +959,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->periods = 0;
 		if (d->output != 0) {
 			written = refused = 0;
+			memset(&p1607_aud, 0, sizeof(p1607_aud));
 			say("hakios: audio: playing\n");
 		}
 		if (d->object == OBJECT_CODEC) {
@@ -1036,6 +1039,45 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
  * tree says the phone's haptics are "closed-loop": see mkidentity.py.) Said the first times, with
  * how loud.
  */
+/* P1607-v1: read-only 5 s audio HAL I/O timing & thread CPU counters (active playback only). */
+static struct {
+	uint64_t win_start_ns;
+	uint64_t win_tid;
+	uint64_t win_u_us;
+	uint64_t win_s_us;
+	uint32_t calls;
+	uint64_t frames;
+	uint64_t refused;
+	uint64_t wall_ns;
+	uint64_t write_ns;
+} p1607_aud;
+
+static void
+p1607_aud_sample_self(uint64_t *tid_out, uint64_t *u_us_out, uint64_t *s_us_out)
+{
+	thread_t self = mach_thread_self();
+	uint64_t tid = 0, u_us = 0, s_us = 0;
+
+	if (self != MACH_PORT_NULL) {
+		thread_identifier_info_data_t ident;
+		mach_msg_type_number_t ni = THREAD_IDENTIFIER_INFO_COUNT;
+		if (thread_info(self, THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ni) == KERN_SUCCESS) {
+			tid = ident.thread_id;
+		}
+		thread_basic_info_data_t basic;
+		mach_msg_type_number_t nb = THREAD_BASIC_INFO_COUNT;
+		if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&basic, &nb) == KERN_SUCCESS &&
+		    basic.user_time.seconds >= 0 && basic.system_time.seconds >= 0) {
+			u_us = (uint64_t)basic.user_time.seconds * 1000000ull + (uint64_t)basic.user_time.microseconds;
+			s_us = (uint64_t)basic.system_time.seconds * 1000000ull + (uint64_t)basic.system_time.microseconds;
+		}
+		mach_port_deallocate(mach_task_self(), self);
+	}
+	*tid_out = tid;
+	*u_us_out = u_us;
+	*s_us_out = s_us;
+}
+
 static int haptic = -1;          /* the motor driver; -2: not there (the kernel runs without haptic=5) */
 static unsigned haptic_said;
 
@@ -1081,11 +1123,44 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		uint64_t w0 = t0;
 		/* the kernel takes it all or leaves it: this thread must not wait */
-		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
+		int bad = (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0);
+		uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (bad) {
 			refused += frames;
+			p1607_aud.refused += frames;
 		}
 		written += frames;
+		if (p1607_aud.win_start_ns == 0) {
+			p1607_aud.win_start_ns = t0;
+			p1607_aud_sample_self(&p1607_aud.win_tid, &p1607_aud.win_u_us, &p1607_aud.win_s_us);
+		}
+		p1607_aud.calls++;
+		p1607_aud.frames += frames;
+		p1607_aud.write_ns += t1 - w0;
+		p1607_aud.wall_ns += t1 - t0;
+		if (t1 - p1607_aud.win_start_ns >= 5000000000ull) {
+			uint64_t tid = 0, u_now = 0, s_now = 0;
+			p1607_aud_sample_self(&tid, &u_now, &s_now);
+			uint64_t du = (tid != 0 && tid == p1607_aud.win_tid && u_now >= p1607_aud.win_u_us) ? (u_now - p1607_aud.win_u_us) : 0;
+			uint64_t ds = (tid != 0 && tid == p1607_aud.win_tid && s_now >= p1607_aud.win_s_us) ? (s_now - p1607_aud.win_s_us) : 0;
+			say("p1607-audio: tid=%llu span_ms=%llu calls=%u frames=%llu refused=%llu wall_us=%llu write_us=%llu thr_u_us=%llu thr_s_us=%llu\n",
+			    (unsigned long long)tid, (unsigned long long)((t1 - p1607_aud.win_start_ns) / 1000000ull),
+			    p1607_aud.calls, (unsigned long long)p1607_aud.frames, (unsigned long long)p1607_aud.refused,
+			    (unsigned long long)(p1607_aud.wall_ns / 1000ull), (unsigned long long)(p1607_aud.write_ns / 1000ull),
+			    (unsigned long long)du, (unsigned long long)ds);
+			p1607_aud.win_start_ns = t1;
+			p1607_aud.win_tid = tid;
+			p1607_aud.win_u_us = u_now;
+			p1607_aud.win_s_us = s_now;
+			p1607_aud.calls = 0;
+			p1607_aud.frames = 0;
+			p1607_aud.refused = 0;
+			p1607_aud.wall_ns = 0;
+			p1607_aud.write_ns = 0;
+		}
 	}
 	return 0;
 }

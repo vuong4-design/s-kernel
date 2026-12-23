@@ -27,6 +27,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/arm/thread_status.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -80,6 +82,12 @@ struct mfc_decoder {
 	bool pending_set[PENDING_MAX];
 	uint8_t *stream;
 	size_t stream_bytes;
+	struct {
+		uint64_t win_start_ns;
+		uint64_t win_tid;
+		uint32_t calls, emits, drops, zc_calls, tid_changes;
+		uint64_t in_bytes, wall_ns, nal_ns, ioctl_ns, lock_ns, emit_ns, cpu_us;
+	} p1607;
 };
 
 static unsigned p1573_create_count,p1573_refused_count;
@@ -97,6 +105,117 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+}
+
+static uint64_t
+p1607_self_tid_and_cpu_us(uint64_t *cpu_us_out)
+{
+	thread_t self = mach_thread_self();
+	uint64_t tid = 0;
+	uint64_t cpu = 0;
+
+	if (self != MACH_PORT_NULL) {
+		thread_identifier_info_data_t ident;
+		mach_msg_type_number_t ni = THREAD_IDENTIFIER_INFO_COUNT;
+		if (thread_info(self, THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ni) == KERN_SUCCESS) {
+			tid = ident.thread_id;
+		}
+		thread_basic_info_data_t basic;
+		mach_msg_type_number_t nb = THREAD_BASIC_INFO_COUNT;
+		if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&basic, &nb) == KERN_SUCCESS &&
+		    basic.user_time.seconds >= 0 && basic.system_time.seconds >= 0) {
+			cpu = ((uint64_t)basic.user_time.seconds + (uint64_t)basic.system_time.seconds) * 1000000ull +
+			    (uint64_t)basic.user_time.microseconds + (uint64_t)basic.system_time.microseconds;
+		}
+		mach_port_deallocate(mach_task_self(), self);
+	}
+	if (cpu_us_out != NULL) {
+		*cpu_us_out = cpu;
+	}
+	return tid;
+}
+
+static void
+p1607_addr_sym(char *buf, size_t n, uintptr_t addr)
+{
+	Dl_info info = { 0 };
+
+	if (addr != 0 && dladdr((void *)addr, &info) != 0 && info.dli_fname != NULL && info.dli_fbase != NULL) {
+		const char *base = strrchr(info.dli_fname, '/');
+		snprintf(buf, n, "%s+0x%llx", base ? base + 1 : info.dli_fname,
+		    (unsigned long long)(addr - (uintptr_t)info.dli_fbase));
+	} else {
+		snprintf(buf, n, "0x%llx", (unsigned long long)addr);
+	}
+}
+
+/* Non-suspending top-3 thread PC/LR snapshot inside mediaserverd, once per 5 s while decoding. */
+static void
+p1607_media_pc_sample(unsigned mfc_id)
+{
+	thread_act_array_t threads = NULL;
+	mach_msg_type_number_t count = 0;
+	thread_t self = mach_thread_self();
+
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		if (self != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), self);
+		return;
+	}
+	struct { thread_t port; integer_t usage; } top[3] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+	if (count <= 128) {
+		for (mach_msg_type_number_t i = 0; i < count; i++) {
+			if (threads[i] == self) continue;
+			thread_basic_info_data_t info;
+			mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+			if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&info, &n) != KERN_SUCCESS ||
+			    (info.flags & TH_FLAGS_IDLE) || info.cpu_usage <= 0) {
+				continue;
+			}
+			for (unsigned k = 0; k < 3; k++) {
+				if (info.cpu_usage > top[k].usage) {
+					for (unsigned l = 2; l > k; l--) top[l] = top[l - 1];
+					top[k].port = threads[i];
+					top[k].usage = info.cpu_usage;
+					break;
+				}
+			}
+		}
+		char line[640];
+		int pos = snprintf(line, sizeof(line), "p1607-media-pc: id=%u thr=%u", mfc_id, (unsigned)count);
+		unsigned emitted = 0;
+		for (unsigned k = 0; k < 3 && top[k].port != MACH_PORT_NULL; k++) {
+			arm_thread_state64_t st;
+			mach_msg_type_number_t ns = ARM_THREAD_STATE64_COUNT;
+			thread_identifier_info_data_t ident;
+			mach_msg_type_number_t ni = THREAD_IDENTIFIER_INFO_COUNT;
+			if (thread_info(top[k].port, THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ni) != KERN_SUCCESS ||
+			    thread_get_state(top[k].port, ARM_THREAD_STATE64, (thread_state_t)&st, &ns) != KERN_SUCCESS) {
+				continue;
+			}
+			char pc[96], lr[96];
+			p1607_addr_sym(pc, sizeof(pc), (uintptr_t)arm_thread_state64_get_pc(st));
+			p1607_addr_sym(lr, sizeof(lr), (uintptr_t)arm_thread_state64_get_lr(st));
+			if (pos > 0 && (size_t)pos < sizeof(line) - 4) {
+				pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " t%u=%llu:%d:%s/%s",
+				    emitted, (unsigned long long)ident.thread_id, (int)top[k].usage, pc, lr);
+				emitted++;
+			}
+		}
+		if (emitted > 0 && pos > 0) {
+			if ((size_t)pos >= sizeof(line) - 1) pos = (int)sizeof(line) - 2;
+			line[pos++] = '\n';
+			write(2, line, (size_t)pos);
+		}
+	}
+	for (mach_msg_type_number_t i = 0; i < count; i++) {
+		mach_port_deallocate(mach_task_self(), threads[i]);
+	}
+	if (threads != NULL) {
+		vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+	}
+	if (self != MACH_PORT_NULL) {
+		mach_port_deallocate(mach_task_self(), self);
+	}
 }
 
 static struct mfc_decoder *
@@ -285,7 +404,10 @@ emit(struct mfc_decoder *d, uint32_t tag, CVPixelBufferRef image)
 		}
         unsigned frames73=image?__atomic_add_fetch(&d->p1573_frames,1,__ATOMIC_RELAXED):__atomic_add_fetch(&d->p1573_drops,1,__ATOMIC_RELAXED);
         if(frames73==1 || frames73%64==0)say("p1573-vt-mfc: id=%u event=%s count=%u scope=hardware_emit_path\n",d->p1573_id,image?"frame":"drop",frames73);
+        if(image)d->p1607.emits++;else d->p1607.drops++;
+		uint64_t emit_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		VTDecoderSessionEmitDecodedFrame_(d->session, d->pending[i], noErr, image != NULL ? 0 : 2 /* kVTDecodeInfo_FrameDropped */, image);
+		d->p1607.emit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - emit_t0;
 		/*
 		 * The frame crosses to the client's process after this returns, and until the client has it nothing says it is in use: released now, the pool gives it out again and the
 		 * next frame overwrites it. (Seen on the phone, mfc_vt at full speed: frame 0 with frame 1's picture, and one frame of the burst at a drain.) So the last few stay held.
@@ -323,8 +445,12 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 	if (d->zc) {
 		IOSurfaceRef surface = CVPixelBufferGetIOSurface(image);
 
+		d->p1607.zc_calls++;
 		request.surface = surface != NULL ? IOSurfaceGetID(surface) : 0;
-		if (ioctl(d->fd, HAKIOS_MFC_DECODE, &request) != 0) {
+		uint64_t io_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		int io_rc = ioctl(d->fd, HAKIOS_MFC_DECODE, &request);
+		d->p1607.ioctl_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - io_t0;
+		if (io_rc != 0) {
 			int why = errno;
 
 			d->spare = image;
@@ -349,8 +475,10 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 		 * lock raises it; taken after the ioctl, when the frame is in memory.
 		 */
 		if (surface != NULL && !request.finished) {
+			uint64_t lk_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			IOSurfaceLock(surface, 0, NULL);
 			IOSurfaceUnlock(surface, 0, NULL);
+			d->p1607.lock_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lk_t0;
 		}
 		if (finished != NULL) {
 			*finished = request.finished != 0;
@@ -400,10 +528,21 @@ static OSStatus
 decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flags, uint32_t *info)
 {
 	struct mfc_decoder *d = storage(decoder);
+	uint64_t df_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t cpu_t0 = 0, tid_now = p1607_self_tid_and_cpu_us(&cpu_t0);
+	if (d->p1607.win_start_ns == 0) {
+		d->p1607.win_start_ns = df_t0;
+		d->p1607.win_tid = tid_now;
+	} else if (tid_now != 0 && tid_now != d->p1607.win_tid) {
+		d->p1607.tid_changes++;
+		d->p1607.win_tid = tid_now;
+	}
+	d->p1607.calls++;
     unsigned inputs73=__atomic_add_fetch(&d->p1573_inputs,1,__ATOMIC_RELAXED);
     if(inputs73==1 || inputs73%64==0)say("p1573-vt-mfc: id=%u event=input count=%u\n",d->p1573_id,inputs73);
 	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
 	size_t total = block != NULL ? CMBlockBufferGetDataLength(block) : 0, at = 0, out = 0, room = d->stream_bytes;
+	d->p1607.in_bytes += total;
 	uint8_t *source = malloc(total + 1);
 	OSStatus status;
 
@@ -431,6 +570,7 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 	}
 	d->stream_bytes = room;
 	free(source);
+	d->p1607.nal_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - df_t0;
 	if (d->stream == NULL) {
 		VTDecoderSessionEmitDecodedFrame_(d->session, frame, ERR_MALFUNCTION, 0, NULL);
 		return noErr;
@@ -470,6 +610,27 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 		VTDecoderSessionEmitDecodedFrame_(d->session, frame, ERR_MALFUNCTION, 0, NULL);
 	} else if (status != noErr) {
 		emit(d, tag, NULL);     /* (emits with no image and the dropped flag) */
+	}
+	uint64_t df_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t cpu_t1 = 0;
+	(void)p1607_self_tid_and_cpu_us(&cpu_t1);
+	d->p1607.wall_ns += df_t1 - df_t0;
+	if (cpu_t1 >= cpu_t0) {
+		d->p1607.cpu_us += cpu_t1 - cpu_t0;
+	}
+	if (df_t1 - d->p1607.win_start_ns >= 5000000000ull) {
+		uint64_t span_ms = (df_t1 - d->p1607.win_start_ns) / 1000000ull;
+		say("p1607-mfc: id=%u tid=%llu tid_chg=%u span_ms=%llu calls=%u emits=%u drops=%u zc=%u in_kb=%llu wall_us=%llu nal_us=%llu ioctl_us=%llu lock_us=%llu emit_us=%llu cpu_us=%llu\n",
+		    d->p1573_id, (unsigned long long)d->p1607.win_tid, d->p1607.tid_changes,
+		    (unsigned long long)span_ms, d->p1607.calls, d->p1607.emits, d->p1607.drops,
+		    d->p1607.zc_calls, (unsigned long long)(d->p1607.in_bytes >> 10),
+		    (unsigned long long)(d->p1607.wall_ns / 1000ull), (unsigned long long)(d->p1607.nal_ns / 1000ull),
+		    (unsigned long long)(d->p1607.ioctl_ns / 1000ull), (unsigned long long)(d->p1607.lock_ns / 1000ull),
+		    (unsigned long long)(d->p1607.emit_ns / 1000ull), (unsigned long long)d->p1607.cpu_us);
+		p1607_media_pc_sample(d->p1573_id);
+		memset(&d->p1607, 0, sizeof(d->p1607));
+		d->p1607.win_start_ns = df_t1;
+		d->p1607.win_tid = tid_now;
 	}
 	return noErr;
 }
