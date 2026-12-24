@@ -85,7 +85,7 @@ struct mfc_decoder {
 	struct {
 		uint64_t win_start_ns;
 		uint64_t win_tid;
-		uint32_t calls, emits, drops, zc_calls, tid_changes, copy_frames;
+		uint32_t calls, emits, drops, zc_calls, tid_changes, copy_frames, last_w, last_h, last_ystr, last_uvstr;
 		uint64_t copy_rows, copy_bytes, in_bytes;
 		uint64_t wall_ns, nal_wall_ns, ioctl_wall_ns, lock_wall_ns, emit_wall_ns;
 		uint64_t cpu_us, nal_cpu_us, ioctl_cpu_us, emit_cpu_us;
@@ -567,6 +567,10 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 		uint32_t cw = request.width != 0 ? request.width : d->width;
 		uint32_t ch = request.height != 0 ? request.height : d->height;
 		d->p1607.copy_frames++;
+		d->p1607.last_w = cw;
+		d->p1607.last_h = ch;
+		d->p1607.last_ystr = request.y_stride;
+		d->p1607.last_uvstr = request.uv_stride;
 		d->p1607.copy_rows += (uint64_t)ch + (uint64_t)(ch / 2u);
 		d->p1607.copy_bytes += (uint64_t)cw * (uint64_t)ch + (uint64_t)cw * (uint64_t)(ch / 2u);
 		emit(d, request.shown_tag, image);
@@ -680,11 +684,13 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 		uint64_t span_ms = (df_t1 - d->p1607.win_start_ns) / 1000000ull;
 		uint64_t io_w_us = d->p1607.ioctl_wall_ns / 1000ull;
 		uint64_t io_wait_us = io_w_us > d->p1607.ioctl_cpu_us ? (io_w_us - d->p1607.ioctl_cpu_us) : 0ull;
-		say("p1607-mfc: id=%u tid=%llu tid_chg=%u span_ms=%llu calls=%u emits=%u drops=%u zc=%u cp_frm=%u cp_rows=%llu cp_kb=%llu in_kb=%llu wall_us=%llu nal_w=%llu io_w=%llu io_wait=%llu lk_w=%llu em_w=%llu cpu_us=%llu nal_c=%llu io_c=%llu em_c=%llu\n",
+		say("p1607-mfc: id=%u tid=%llu tid_chg=%u span_ms=%llu calls=%u emits=%u drops=%u zc=%u cp_frm=%u cp_rows=%llu cp_kb=%llu geom=%ux%u:%u/%u in_kb=%llu wall_us=%llu nal_w=%llu io_w=%llu io_wait=%llu lk_w=%llu em_w=%llu cpu_us=%llu nal_c=%llu io_c=%llu em_c=%llu\n",
 		    d->p1573_id, (unsigned long long)d->p1607.win_tid, d->p1607.tid_changes,
 		    (unsigned long long)span_ms, d->p1607.calls, d->p1607.emits, d->p1607.drops,
 		    d->p1607.zc_calls, d->p1607.copy_frames, (unsigned long long)d->p1607.copy_rows,
-		    (unsigned long long)(d->p1607.copy_bytes >> 10), (unsigned long long)(d->p1607.in_bytes >> 10),
+		    (unsigned long long)(d->p1607.copy_bytes >> 10),
+		    d->p1607.last_w, d->p1607.last_h, d->p1607.last_ystr, d->p1607.last_uvstr,
+		    (unsigned long long)(d->p1607.in_bytes >> 10),
 		    (unsigned long long)(d->p1607.wall_ns / 1000ull), (unsigned long long)(d->p1607.nal_wall_ns / 1000ull),
 		    (unsigned long long)io_w_us, (unsigned long long)io_wait_us,
 		    (unsigned long long)(d->p1607.lock_wall_ns / 1000ull), (unsigned long long)(d->p1607.emit_wall_ns / 1000ull),

@@ -46,7 +46,11 @@ class TestP1607TelemetryContract(unittest.TestCase):
         cpu = read("userland/src/cputop.c")
         mfc = read("userland/src/mfc_decoder.c")
         aud = read("userland/src/audio_plugin.c")
-        for tok in ('!strcmp(n,"mediaserverd")', '!strcmp(n,"backboardd")', "p1607_media_threads(", "p1607-media-thr:"):
+        for tok in (
+            '!strcmp(n,"mediaserverd")', '!strcmp(n,"backboardd")',
+            "p1607_proc_threads(", "p1607_media_threads(",
+            "p1607-media-thr:", "p1607-bb-thr:", "p1607-wkgpu-thr:", "p1607-wkweb-thr:",
+        ):
             self.assertIn(tok, cpu)
         for tok in (
             "p1607_self_tid_and_cpu_us(",
@@ -56,6 +60,7 @@ class TestP1607TelemetryContract(unittest.TestCase):
             "cp_frm=%u",
             "cp_rows=%llu",
             "cp_kb=%llu",
+            "geom=%ux%u:%u/%u",
             "io_w=%llu",
             "io_wait=%llu",
             "io_c=%llu",

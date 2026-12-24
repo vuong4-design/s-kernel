@@ -227,36 +227,43 @@ static bool p141_focus(const char *n){
         !strcmp(n,"geod") || !strcmp(n,"locationd") || !strcmp(n,"trustd") || !strcmp(n,"amsengagementd") ||
         !strcmp(n,"mobileassetd") || !strcmp(n,"UserEventAgent") || !strcmp(n,"RemoteManagementAgent") || !strcmp(n,"remotemanagementd") || !strcmp(n,"bluetoothd") || strstr(n,"Poster")!=NULL;
 }
-/* P1607-v1: read-only per-thread CPU attribution for mediaserverd during active load.
- * Uses the existing 5 s cputop tick and libproc unique-ID ABI; zero extra wakeups. */
-static struct p1552_thread_row p1607_mprev[P1552_TIDS];
-static unsigned p1607_mprev_n;
-static int p1607_mprev_pid;
-static uint64_t p1607_mprev_at;
-static void p1607_media_threads(int pid, uint64_t at, uint32_t numer, uint32_t denom){
-    if(pid<=0 || !numer || !denom){p1607_mprev_n=0;p1607_mprev_at=0;p1607_mprev_pid=0;return;}
+/* P1607-v3: read-only per-thread CPU attribution for mediaserverd, backboardd,
+ * WebKit.GPU, and WebKit.WebContent during active load. Uses the existing 5 s
+ * cputop tick and libproc unique-ID ABI; zero extra wakeups. */
+#define P1607_TOP_MAX 10u
+struct p1607_thr_state {
+    struct p1552_thread_row prev[P1552_TIDS];
+    unsigned prev_n;
+    int prev_pid;
+    uint64_t prev_at;
+};
+static struct p1607_thr_state p1607_st_media, p1607_st_bb, p1607_st_wkgpu, p1607_st_wkweb;
+static void p1607_proc_threads(struct p1607_thr_state *st, const char *tag, int pid, unsigned top_k, uint64_t at, uint32_t numer, uint32_t denom){
+    if(pid<=0 || !numer || !denom){st->prev_n=0;st->prev_at=0;st->prev_pid=0;return;}
+    if(top_k>P1607_TOP_MAX)top_k=P1607_TOP_MAX;
     uint64_t ids[P1552_TIDS]={0};
     int bytes=proc_pidinfo(pid,28,0,ids,sizeof(ids));
     unsigned listed=bytes>0 && bytes<=(int)sizeof(ids) && bytes%(int)sizeof(ids[0])==0?(unsigned)bytes/sizeof(ids[0]):0;
     struct p1552_thread_row cur[P1552_TIDS];
-    struct {uint64_t tid,du,ds;int32_t pri;char name[65];} top[5]={{0}};
-    uint64_t span_ns=(p1607_mprev_pid==pid && p1607_mprev_at && at>p1607_mprev_at)?
-        (uint64_t)((double)(at-p1607_mprev_at)*numer/denom):0;
+    struct {uint64_t tid,du,ds;int32_t pri;char name[65];} top[P1607_TOP_MAX]={{0}};
+    uint64_t span_ns=(st->prev_pid==pid && st->prev_at && at>st->prev_at)?
+        (uint64_t)((double)(at-st->prev_at)*numer/denom):0;
     bool fresh=span_ns>0 && span_ns<=15000000000ull;
-    unsigned read=0,matched=0;
-    uint64_t sum_du=0,sum_ds=0;
+    unsigned read=0,matched=0,new_n=0;
+    uint64_t sum_du=0,sum_ds=0,new_tot_ns=0;
     for(unsigned i=0;i<listed;i++){
         struct p1552_threadinfo t={0};
         if(!ids[i] || proc_pidinfo(pid,15,ids[i],&t,sizeof(t))!=(int)sizeof(t))continue;
         cur[read++]=(struct p1552_thread_row){ids[i],t.user,t.system};
         if(!fresh)continue;
-        for(unsigned j=0;j<p1607_mprev_n;j++){
-            const struct p1552_thread_row *old=&p1607_mprev[j];
+        bool hit=false;
+        for(unsigned j=0;j<st->prev_n;j++){
+            const struct p1552_thread_row *old=&st->prev[j];
             if(old->tid!=ids[i] || t.user<old->user || t.system<old->system)continue;
             uint64_t du=t.user-old->user,ds=t.system-old->system;
-            matched++;sum_du+=du;sum_ds+=ds;
-            for(unsigned k=0;k<5;k++)if(du+ds>top[k].du+top[k].ds){
-                for(unsigned l=4;l>k;l--)top[l]=top[l-1];
+            hit=true;matched++;sum_du+=du;sum_ds+=ds;
+            for(unsigned k=0;k<top_k;k++)if(du+ds>top[k].du+top[k].ds){
+                for(unsigned l=top_k-1u;l>k;l--)top[l]=top[l-1u];
                 top[k].tid=ids[i];top[k].du=du;top[k].ds=ds;top[k].pri=t.curpri;
                 memcpy(top[k].name,t.name,64);top[k].name[64]=0;
                 for(unsigned l=0;l<64 && top[k].name[l];l++){
@@ -267,20 +274,25 @@ static void p1607_media_threads(int pid, uint64_t at, uint32_t numer, uint32_t d
             }
             break;
         }
+        if(!hit){new_n++;new_tot_ns+=t.user+t.system;}
     }
     if(fresh && matched){
-        printf("p1607-media-thr: pid=%d span_ms=%llu listed=%u read=%u matched=%u trunc=%u sum_u_ms=%llu sum_s_ms=%llu top=",
-            pid,(unsigned long long)(span_ns/1000000ull),listed,read,matched,(unsigned)(bytes>=(int)sizeof(ids)),
+        printf("%s pid=%d span_ms=%llu listed=%u read=%u matched=%u new_n=%u new_ms=%llu trunc=%u sum_u_ms=%llu sum_s_ms=%llu top=",
+            tag,pid,(unsigned long long)(span_ns/1000000ull),listed,read,matched,new_n,
+            (unsigned long long)(new_tot_ns/1000000ull),(unsigned)(bytes>=(int)sizeof(ids)),
             (unsigned long long)(sum_du/1000000ull),(unsigned long long)(sum_ds/1000000ull));
-        for(unsigned k=0;k<5 && top[k].tid;k++){
+        for(unsigned k=0;k<top_k && top[k].tid;k++){
             if(k)printf(",");
-            printf("%llu(%s,p%d,u%llu,s%llu)",(unsigned long long)top[k].tid,top[k].name[0]?top[k].name:"?",
+            printf("%llu(%.36s,p%d,u%llu,s%llu)",(unsigned long long)top[k].tid,top[k].name[0]?top[k].name:"?",
                 top[k].pri,(unsigned long long)(top[k].du/1000000ull),(unsigned long long)(top[k].ds/1000000ull));
         }
         printf("\n");
     }
-    memcpy(p1607_mprev,cur,read*sizeof(cur[0]));
-    p1607_mprev_n=read;p1607_mprev_pid=pid;p1607_mprev_at=at;
+    memcpy(st->prev,cur,read*sizeof(cur[0]));
+    st->prev_n=read;st->prev_pid=pid;st->prev_at=at;
+}
+static void p1607_media_threads(int pid, uint64_t at, uint32_t numer, uint32_t denom){
+    p1607_proc_threads(&p1607_st_media,"p1607-media-thr:",pid,10u,at,numer,denom);
 }
 /* Only metadata, never open, repair or delete the management database. */
 static void p141_db_meta(void){
@@ -538,7 +550,7 @@ main(int argc, char **argv)
 			double span = (double)(at - before);
 			printf("cputop: %llu s: %.0f%% in all:", (unsigned long long)((at - start) * timebase.numer / timebase.denom / 1000000000ull),
 			    span > 0 ? 100.0 * (double)all / span : 0);
-            int p1552_backboard=0,p1566_poster=0,p1566_running=0,p1607_media_pid=0;double p1562_poster_percent=0;
+            int p1552_backboard=0,p1566_poster=0,p1566_running=0,p1607_media_pid=0,p1607_bb_pid=0,p1607_wkgpu_pid=0,p1607_wkweb_pid=0;double p1562_poster_percent=0;
             unsigned p1577_top=0;int p1577_pid[8]={0};
             memset(current82,0,sizeof(current82));
 			for (int i = 0; i < n && shown < SHOWN; i++) {
@@ -558,13 +570,19 @@ main(int argc, char **argv)
                     if(rank77){p1577_top|=1u<<(rank77-1);p1577_pid[rank77-1]=shares[i].pid;}
                 }
                 if(p1552 && !strcmp(name,"backboardd"))p1552_backboard=shares[i].pid;
-                if(percent>=10.0 && !strcmp(name,"mediaserverd"))p1607_media_pid=shares[i].pid;
+                if(!p1607_media_pid && percent>=10.0 && !strcmp(name,"mediaserverd"))p1607_media_pid=shares[i].pid;
+                if(!p1607_bb_pid && percent>=8.0 && !strcmp(name,"backboardd"))p1607_bb_pid=shares[i].pid;
+                if(!p1607_wkgpu_pid && percent>=8.0 && !strcmp(name,"com.apple.WebKit.GPU"))p1607_wkgpu_pid=shares[i].pid;
+                if(!p1607_wkweb_pid && percent>=8.0 && !strcmp(name,"com.apple.WebKit.WebContent"))p1607_wkweb_pid=shares[i].pid;
                 if(p1566_cpu_on && percent>=10.0){if(!strcmp(name,"PosterBoard"))p1566_poster=shares[i].pid;else if(!strcmp(name,"runningboardd"))p1566_running=shares[i].pid;}
 				printf(" %s[%d] %.0f%%", name, shares[i].pid, percent);
 				shown++;
 			}
 			printf("\n");
             p1607_media_threads(p1607_media_pid,at,timebase.numer,timebase.denom);
+            p1607_proc_threads(&p1607_st_bb,"p1607-bb-thr:",p1607_bb_pid,8u,at,timebase.numer,timebase.denom);
+            p1607_proc_threads(&p1607_st_wkgpu,"p1607-wkgpu-thr:",p1607_wkgpu_pid,8u,at,timebase.numer,timebase.denom);
+            p1607_proc_threads(&p1607_st_wkweb,"p1607-wkweb-thr:",p1607_wkweb_pid,8u,at,timebase.numer,timebase.denom);
             /* c63 reserves a boot-age window even if an idle pair is
              * incomplete; discard that baseline before fast sampling. */
             if(p1560_cpu_on && (p1563_cpu_on || p1552_looks>=8u || (p1561_cpu_on && !(p1552_looks%2u))) && span>0){
