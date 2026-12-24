@@ -1169,7 +1169,7 @@ hakios_media_init(void)
 	crash_watch();
 	pthread_once(&p1609_once, p1609_init_flags);
 	p1609_install_au_objc_hooks();
-	say("p1609-audio-dsp: bypass_spk_prot=%u targets=spp2,spp3,atsp,lsmg keep_volume=voli guard=kernel_hakios_guard\n",
+	say("p1609-audio-dsp: bypass_spk_prot=%u mode=d22_spk_chain targets=15 keep=voli,dccb,fxgn,happ,bem2 guard=kernel_hakios_guard\n",
 	    p1609_spkdsp_bypass_on ? 1u : 0u);
 	p12752_start_sampler(1);
 	metal_left_alone = boot_arg("mediamtl=1");
