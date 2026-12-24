@@ -57,6 +57,7 @@
 #include <sys/hakios.mfc.h>
 #include <sys/hakios.physmap.h>
 #include <sys/hakios.log.h>
+#include "hakios.p1608_mfc_copy.h"
 #if __has_include(<kern/hakios_p125.h>)
 #include <kern/hakios_p125.h>
 #define P54_MFC_SET(bits) ((void)__atomic_fetch_or(&hakios_p12754_mfc_state,(bits),__ATOMIC_RELEASE))
@@ -1515,6 +1516,7 @@ static int
 frame_out(const struct mfc_result *r, struct hakios_mfc_decode *d)
 {
 	uint32_t w = I.crop_w, h = I.crop_h;
+	size_t bulk_bytes = 0;
 	int error = 0;
 
 	if (d->y == 0 || d->uv == 0 || d->y_stride < w || d->uv_stride < w) {
@@ -1523,11 +1525,28 @@ frame_out(const struct mfc_result *r, struct hakios_mfc_decode *d)
 	if (w > d->room_width || h > d->room_height) {
 		return ERANGE;          /* the client's planes are for a smaller picture */
 	}
-	for (uint32_t i = 0; i < h && error == 0; i++) {
-		error = copyout(r->y + (i + I.crop_y) * I.stride + I.crop_x, (user_addr_t)d->y + i * d->y_stride, w);
+	if (p1608_mfc_plane_bulk_ok(I.crop_x, w, h, I.stride, d->y_stride, &bulk_bytes)) {
+		static uint32_t p1608_mfc_said;
+		if (!__atomic_exchange_n(&p1608_mfc_said, 1u, __ATOMIC_RELAXED)) {
+			say("p1608-mfc: bulk_plane_copyout=1 w=%u h=%u stride=%u\n", w, h, I.stride);
+		}
+		error = copyout(r->y + (size_t)I.crop_y * I.stride, (user_addr_t)d->y, bulk_bytes);
+	} else {
+		for (uint32_t i = 0; i < h && error == 0; i++) {
+			error = copyout(r->y + (size_t)(i + I.crop_y) * I.stride + I.crop_x,
+			    (user_addr_t)d->y + (size_t)i * d->y_stride, w);
+		}
 	}
-	for (uint32_t i = 0; i < h / 2 && error == 0; i++) {
-		error = copyout(r->uv + (i + I.crop_y / 2) * I.stride + (I.crop_x & ~1u), (user_addr_t)d->uv + i * d->uv_stride, w);
+	if (error == 0) {
+		uint32_t uv_rows = h / 2;
+		if (p1608_mfc_plane_bulk_ok(I.crop_x & ~1u, w, uv_rows, I.stride, d->uv_stride, &bulk_bytes)) {
+			error = copyout(r->uv + (size_t)(I.crop_y / 2) * I.stride, (user_addr_t)d->uv, bulk_bytes);
+		} else {
+			for (uint32_t i = 0; i < uv_rows && error == 0; i++) {
+				error = copyout(r->uv + (size_t)(i + I.crop_y / 2) * I.stride + (I.crop_x & ~1u),
+				    (user_addr_t)d->uv + (size_t)i * d->uv_stride, w);
+			}
+		}
 	}
 	return error;
 }

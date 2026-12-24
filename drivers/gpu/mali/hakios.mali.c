@@ -77,6 +77,7 @@
 #include "hakios.p1597_gpu_idle.h"
 #include "hakios.p1601_gpu_grace.h"
 #include "hakios.p1605_psci3b2.h"
+#include "hakios.p1608_mali_irq.h"
 #include "hakios.p122_diag.h" /* pure read-only latency histogram and mode guards */
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -1908,6 +1909,12 @@ mali_irq_arm(void)
 		mali_irq_attached = true;
 		say("mali: job irq=1: SPI %u (GIC INTID %u) attached; JOB_INT_MASK %#x (wrote %#x); the done bit is still "
 		    "the answer\n", MALI_JOB_SPI, MALI_JOB_INTID, rd(mali, JOB_INT_MASK), MALI_JOB_MASK);
+		{
+			static uint32_t p1608_irq_said;
+			if (!__atomic_exchange_n(&p1608_irq_said, 1u, __ATOMIC_RELAXED)) {
+				say("p1608-mali-irq: pre_sleep_fast_poll_guard=1\n");
+			}
+		}
 	}
 	return true;
 }
@@ -1984,19 +1991,26 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 			delay(10);
 			mali_spin_rounds++;p1278_spins_total++;
 		}
+		uint64_t naps0 = mali_naps;
 		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 		while (mach_absolute_time() < deadline) {
 			if (job_bits(rd(mali, at), mask, want)) {
-				if (__atomic_load_n(&mali_irq_count, __ATOMIC_ACQUIRE) == gen) {
+				bool slept = mali_naps != naps0;
+				bool irq_arrived = __atomic_load_n(&mali_irq_count, __ATOMIC_ACQUIRE) != gen;
+				enum p1608_mali_irq_outcome out = p1608_mali_irq_classify(slept, irq_arrived);
+				if (out == P1608_MALI_IRQ_LATE) {
 					mali_irq_late++;
 					if (++mali_irq_missing >= MALI_IRQ_MISSES) {
 						mali_irq_fallback();
 					}
-				} else {
+					p1279_irq_observe();
+				} else if (out == P1608_MALI_IRQ_WAKE) {
 					mali_irq_missing = 0;
 					mali_irq_waits++;
+					p1279_irq_observe();
+				} else if (irq_arrived) {
+					mali_irq_missing = 0;
 				}
-                p1279_irq_observe();
 				return true;
 			}
 			uint64_t nap;

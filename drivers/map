@@ -37,6 +37,7 @@ display bsd/dev/hakios.p127545_disp_access.h
 display/dpu bsd/dev/hakios.lga_dpu.c
 media/mfc bsd/dev/hakios.exynos_mfc.c
 media/mfc bsd/dev/hakios.exynos_mfc_test.h
+media/mfc bsd/dev/hakios.p1608_mfc_copy.h
 display bsd/dev/hakios.p1278_panel.h
 display/panel bsd/dev/hakios.s6e3ha8.c
 display/panel bsd/dev/hakios.s6e3ha8_gamma.h
@@ -52,6 +53,7 @@ gpu/mali bsd/dev/hakios.mali_lab.h
 gpu/mali bsd/dev/hakios.p1596_gpu_shadow.h
 gpu/mali bsd/dev/hakios.p1597_gpu_idle.h
 gpu/mali bsd/dev/hakios.p1601_gpu_grace.h
+gpu/mali bsd/dev/hakios.p1608_mali_irq.h
 gpu/mali bsd/dev/hakios.p7_gpu_lab.h
 gpu/mali bsd/dev/hakios.p5_lab.h
 gpu/mali iokit/Kernel/hakios.mali.cpp

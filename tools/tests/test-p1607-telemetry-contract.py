@@ -99,15 +99,61 @@ class TestP1607TelemetryContract(unittest.TestCase):
         ):
             self.assertIn(tok, inj)
 
+    def test_p1608_phase2_kernel_opt_contract(self):
+        dmap = read("drivers/map")
+        mali_h = read("drivers/gpu/mali/hakios.p1608_mali_irq.h")
+        mali_c = read("drivers/gpu/mali/hakios.mali.c")
+        mfc_h = read("drivers/media/mfc/hakios.p1608_mfc_copy.h")
+        mfc_c = read("drivers/media/mfc/hakios.exynos_mfc.c")
+        self.assertIn("gpu/mali bsd/dev/hakios.p1608_mali_irq.h", dmap)
+        self.assertIn("media/mfc bsd/dev/hakios.p1608_mfc_copy.h", dmap)
+        for tok in ("P1608_MALI_IRQ_FAST_POLL", "P1608_MALI_IRQ_WAKE", "P1608_MALI_IRQ_LATE", "p1608_mali_irq_classify("):
+            self.assertIn(tok, mali_h)
+        for tok in (
+            '#include "hakios.p1608_mali_irq.h"',
+            "p1608-mali-irq:",
+            "uint64_t naps0 = mali_naps;",
+            "p1608_mali_irq_classify(slept, irq_arrived)",
+        ):
+            self.assertIn(tok, mali_c)
+        self.assertIn("p1608_mfc_plane_bulk_ok(", mfc_h)
+        for tok in (
+            '#include "hakios.p1608_mfc_copy.h"',
+            "p1608-mfc:",
+            "p1608_mfc_plane_bulk_ok(I.crop_x, w, h, I.stride, d->y_stride, &bulk_bytes)",
+            "p1608_mfc_plane_bulk_ok(I.crop_x & ~1u, w, uv_rows, I.stride, d->uv_stride, &bulk_bytes)",
+        ):
+            self.assertIn(tok, mfc_c)
+
     def test_kernel_unchanged_from_ci57(self):
-        # Verify zero policy/kernel changes vs CI #57 (51713f2): C2, bus, clocks, voltage identical.
-        for path in ("drivers/", "xnu/", "socs/", "profiles/"):
+        # Verify C2, bus, clocks, voltage, thermal, charger, input, storage, Wi-Fi/BT policies remain identical to CI #57.
+        for path in ("xnu/", "socs/", "profiles/"):
             diff = subprocess.check_output(
                 ["git", "diff", CI57_KERNEL_SHA, "--", path],
                 cwd=ROOT,
                 text=True,
             )
             self.assertEqual(diff, "", f"unexpected kernel diff in {path} vs CI #57")
+        changed_drivers = set(
+            line.strip()
+            for line in subprocess.check_output(
+                ["git", "diff", "--name-only", CI57_KERNEL_SHA, "--", "drivers/"],
+                cwd=ROOT,
+                text=True,
+            ).splitlines()
+            if line.strip()
+        )
+        allowed = {
+            "drivers/map",
+            "drivers/gpu/mali/hakios.mali.c",
+            "drivers/gpu/mali/hakios.p1608_mali_irq.h",
+            "drivers/media/mfc/hakios.exynos_mfc.c",
+            "drivers/media/mfc/hakios.p1608_mfc_copy.h",
+        }
+        self.assertTrue(
+            changed_drivers.issubset(allowed),
+            f"unexpected driver files changed vs CI #57: {sorted(changed_drivers - allowed)}",
+        )
 
 
 if __name__ == "__main__":

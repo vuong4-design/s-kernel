@@ -215,7 +215,6 @@ class TestP1605Psci3b2Big3C2(unittest.TestCase):
             "drivers/power/exynos/hakios.p1596_mif676.h",
             "drivers/power/hakios.p1547_policy.h",
             "drivers/power/hakios.thermal_provider.c",
-            "drivers/media/mfc/hakios.exynos_mfc.c",
         ):
             diff = subprocess.check_output(
                 ["git", "diff", BASE_112A, "--", untouched],
@@ -223,6 +222,11 @@ class TestP1605Psci3b2Big3C2(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(diff, "", f"unexpected diff in untouched file {untouched}")
+        # P1608-v2 intentionally optimizes MFC frame_out() bulk-plane copyout only;
+        # power/QCH/PMU state markers remain intact.
+        mfc = read("drivers/media/mfc/hakios.exynos_mfc.c")
+        self.assertIn("p1608_mfc_plane_bulk_ok(", mfc)
+        self.assertIn("P54_MFC_SET(", mfc)
 
 
 if __name__ == "__main__":

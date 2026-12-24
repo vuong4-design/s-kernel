@@ -3,6 +3,73 @@
 #include <string.h>
 #include "../../userland/src/s9_p1607_gl_diag.h"
 #include "../../userland/src/s9_p1608_opt.h"
+#include <stdlib.h>
+#include "../../drivers/gpu/mali/hakios.p1608_mali_irq.h"
+#include "../../drivers/media/mfc/hakios.p1608_mfc_copy.h"
+
+static void
+verify_mfc_plane_copy(uint32_t crop_x, uint32_t crop_y, uint32_t w, uint32_t rows,
+    uint32_t src_stride, uint32_t dst_stride, bool expect_bulk)
+{
+	const size_t guard = 64u;
+	size_t src_rows = (size_t)crop_y + (size_t)rows + 4u;
+	size_t src_size = src_rows * (size_t)src_stride + guard * 2u;
+	size_t dst_plane = (size_t)rows * (size_t)dst_stride;
+	size_t dst_size = dst_plane + guard * 2u;
+
+	uint8_t *src_buf = (uint8_t *)malloc(src_size);
+	uint8_t *dst_ref = (uint8_t *)malloc(dst_size);
+	uint8_t *dst_opt = (uint8_t *)malloc(dst_size);
+	assert(src_buf && dst_ref && dst_opt);
+
+	for (size_t k = 0; k < src_size; k++) {
+		src_buf[k] = (uint8_t)((k * 131u + 17u) & 0xffu);
+	}
+	memset(dst_ref, 0xA5, dst_size);
+	memset(dst_opt, 0xA5, dst_size);
+
+	const uint8_t *src = src_buf + guard;
+	uint8_t *ref = dst_ref + guard;
+	uint8_t *opt = dst_opt + guard;
+
+	/* Reference: original row-by-row copyout semantics */
+	for (uint32_t i = 0; i < rows; i++) {
+		memcpy(ref + (size_t)i * dst_stride,
+		    src + (size_t)(i + crop_y) * src_stride + crop_x, w);
+	}
+
+	/* Optimized: bulk-plane fast path with exact fallback */
+	size_t bulk_bytes = 0;
+	bool used_bulk = p1608_mfc_plane_bulk_ok(crop_x, w, rows, src_stride, dst_stride, &bulk_bytes);
+	assert(used_bulk == expect_bulk);
+	if (used_bulk) {
+		assert(bulk_bytes == (size_t)rows * (size_t)w);
+		memcpy(opt, src + (size_t)crop_y * src_stride, bulk_bytes);
+	} else {
+		for (uint32_t i = 0; i < rows; i++) {
+			memcpy(opt + (size_t)i * dst_stride,
+			    src + (size_t)(i + crop_y) * src_stride + crop_x, w);
+		}
+	}
+
+	/* Bit-exact equality across ENTIRE buffer including leading, inter-row padding, and trailing guard bytes */
+	assert(memcmp(dst_ref, dst_opt, dst_size) == 0);
+	for (size_t k = 0; k < guard; k++) {
+		assert(dst_opt[k] == 0xA5);
+		assert(dst_opt[guard + dst_plane + k] == 0xA5);
+	}
+	if (dst_stride > w) {
+		for (uint32_t i = 0; i < rows; i++) {
+			for (uint32_t c = w; c < dst_stride; c++) {
+				assert(opt[(size_t)i * dst_stride + c] == 0xA5);
+			}
+		}
+	}
+
+	free(src_buf);
+	free(dst_ref);
+	free(dst_opt);
+}
 
 static void
 emit_18_draws_rt(struct s9_p1607_gl_diag *d, uint32_t fb, uint32_t col,
@@ -206,6 +273,40 @@ main(void)
 		assert(sent == 1918000ull);
 	}
 
-	printf("PASS P1607-v2/P1608-v1 GL classifier & userland optimization unit tests\n");
+	/* P1608-v2 kernel optimization helpers: Mali IRQ classification & MFC bulk copyout */
+	assert(p1608_mali_irq_classify(false, false) == P1608_MALI_IRQ_FAST_POLL);
+	assert(p1608_mali_irq_classify(false, true) == P1608_MALI_IRQ_FAST_POLL);
+	assert(p1608_mali_irq_classify(true, true) == P1608_MALI_IRQ_WAKE);
+	assert(p1608_mali_irq_classify(true, false) == P1608_MALI_IRQ_LATE);
+	{
+		/* Probation simulation: 200 pre-sleep fast completions + 1024 real IRQ wakes -> observed (late==0) */
+		uint64_t good = 0, late = 0;
+		for (int i = 0; i < 200; i++) {
+			enum p1608_mali_irq_outcome o = p1608_mali_irq_classify(false, false);
+			if (o == P1608_MALI_IRQ_WAKE) good++;
+			else if (o == P1608_MALI_IRQ_LATE) late++;
+		}
+		assert(good == 0 && late == 0);
+		for (int i = 0; i < 1024; i++) {
+			enum p1608_mali_irq_outcome o = p1608_mali_irq_classify(true, true);
+			if (o == P1608_MALI_IRQ_WAKE) good++;
+			else if (o == P1608_MALI_IRQ_LATE) late++;
+		}
+		assert(good == 1024 && late == 0);
+	}
+
+	/* MFC NV12 bulk-plane vs row-by-row bit-exact & guard-byte equivalence (K90-S9-B01) */
+	verify_mfc_plane_copy(0u, 0u, 640u, 360u, 640u, 640u, true);   /* Y 360p exact match */
+	verify_mfc_plane_copy(0u, 0u, 640u, 180u, 640u, 640u, true);   /* UV 360p exact match */
+	verify_mfc_plane_copy(0u, 16u, 640u, 360u, 640u, 640u, true);  /* vertical crop_y still contiguous */
+	verify_mfc_plane_copy(2u, 0u, 640u, 360u, 640u, 640u, false);  /* crop_x != 0 -> fallback */
+	verify_mfc_plane_copy(0u, 0u, 640u, 360u, 704u, 640u, false);  /* padded src stride -> fallback */
+	verify_mfc_plane_copy(0u, 0u, 640u, 360u, 640u, 704u, false);  /* padded dst stride -> fallback + padding guards */
+	verify_mfc_plane_copy(0u, 0u, 65u, 9u, 192u, 256u, false);     /* odd plane with padding -> fallback + guards */
+	verify_mfc_plane_copy(0u, 0u, 65u, 9u, 65u, 65u, true);        /* odd tight plane -> bulk bit-exact */
+	assert(!p1608_mfc_plane_bulk_ok(0u, 0u, 360u, 0u, 0u, NULL));
+	assert(!p1608_mfc_plane_bulk_ok(0u, 640u, 0u, 640u, 640u, NULL));
+
+	printf("PASS P1607-v2/P1608-v2 GL, sensor, Mali IRQ & MFC bulk copyout unit tests\n");
 	return 0;
 }
