@@ -71,6 +71,34 @@ class TestP1607TelemetryContract(unittest.TestCase):
         for tok in ("p1607_aud_sample_self(", "p1607-audio:"):
             self.assertIn(tok, aud)
 
+    def test_p1608_userland_opt_contract(self):
+        hdr = read("userland/src/s9_p1608_opt.h")
+        eagl = read("userland/src/eagl.c")
+        inj = read("userland/src/inject.c")
+        for tok in (
+            "P1608_MAG_UNREQUESTED_INTERVAL_US = 1000000u",
+            "s9_p1608_should_defer_pre_blit_flush(",
+            "s9_p1608_should_emit_fence(",
+            "s9_p1608_mag_due(",
+        ):
+            self.assertIn(tok, hdr)
+        for tok in (
+            '#include "s9_p1608_opt.h"',
+            "eagl_is_panfrost(",
+            "eagl_has_drawn_mirror(",
+            "s9_p1608_should_defer_pre_blit_flush(",
+            "s9_p1608_should_emit_fence(sync_frames, is_panfrost)",
+            "p1608-gl:",
+        ):
+            self.assertIn(tok, eagl)
+        for tok in (
+            '#include "s9_p1608_opt.h"',
+            "s9_p1608_mag_due(",
+            "p1608-mag:",
+            "p1554_period(us,RATE_BOOT,RATE_OFF)",
+        ):
+            self.assertIn(tok, inj)
+
     def test_kernel_unchanged_from_ci57(self):
         # Verify zero policy/kernel changes vs CI #57 (51713f2): C2, bus, clocks, voltage identical.
         for path in ("drivers/", "xnu/", "socs/", "profiles/"):

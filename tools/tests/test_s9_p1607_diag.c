@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../userland/src/s9_p1607_gl_diag.h"
+#include "../../userland/src/s9_p1608_opt.h"
 
 static void
 emit_18_draws_rt(struct s9_p1607_gl_diag *d, uint32_t fb, uint32_t col,
@@ -174,6 +175,37 @@ main(void)
 	assert(d.zero_repeat_frames == 1u);
 	assert(d.zero_first_frames == 0u);
 
-	printf("PASS P1607-v2 GL frame classifier unit tests (rotating display target -> z_rep, offscreen/raw FBO -> z_chg, video seed/smax, partition, window-reset)\n");
+	/* P1608-v1 userland optimization helpers */
+	assert(s9_p1608_should_defer_pre_blit_flush(true, true));
+	assert(!s9_p1608_should_defer_pre_blit_flush(true, false));
+	assert(!s9_p1608_should_defer_pre_blit_flush(false, true));
+	assert(!s9_p1608_should_defer_pre_blit_flush(false, false));
+
+	assert(!s9_p1608_should_emit_fence(P1608_SYNC_OFF, false));
+	assert(!s9_p1608_should_emit_fence(P1608_SYNC_OFF, true));
+	assert(s9_p1608_should_emit_fence(P1608_SYNC_AUTO, false));
+	assert(!s9_p1608_should_emit_fence(P1608_SYNC_AUTO, true));
+	assert(s9_p1608_should_emit_fence(P1608_SYNC_FORCE, true));
+	assert(s9_p1608_should_emit_fence(P1608_SYNC_FORCE, false));
+
+	{
+		uint64_t sent = 0;
+		/* Explicit 0 suppresses dispatch */
+		assert(!s9_p1608_mag_due(0, 1000000ull, &sent));
+		assert(sent == 0);
+		/* Unrequested (-1): first sample fires, then thinned to ~1 Hz (900 ms with 10% tolerance) */
+		assert(s9_p1608_mag_due(-1, 1000000ull, &sent));
+		assert(sent == 1000000ull);
+		assert(!s9_p1608_mag_due(-1, 1020000ull, &sent));
+		assert(!s9_p1608_mag_due(-1, 1899999ull, &sent));
+		assert(s9_p1608_mag_due(-1, 1900000ull, &sent));
+		assert(sent == 1900000ull);
+		/* Explicit client request (20 ms = 20000 us) immediately takes effect */
+		assert(!s9_p1608_mag_due(20000, 1910000ull, &sent));
+		assert(s9_p1608_mag_due(20000, 1918000ull, &sent));
+		assert(sent == 1918000ull);
+	}
+
+	printf("PASS P1607-v2/P1608-v1 GL classifier & userland optimization unit tests\n");
 	return 0;
 }

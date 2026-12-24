@@ -54,6 +54,7 @@
 #include "hakios.input.h"
 #include "metalvk/s9_bootarg_flag.h"
 #include "s9_p1553_input.h"
+#include "s9_p1608_opt.h"
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -1852,6 +1853,8 @@ make_sensor_services(void)
 	    NULL, &sensor.compass_made);
 	say("hakios: sensors: services: light %p, accelerometer %p, proximity %p, gyroscope %p, magnetometer %p\n",
 	    (void *)sensor.light, (void *)sensor.accel, (void *)sensor.proximity, (void *)sensor.gyro, (void *)sensor.compass);
+	say("p1608-mag: unrequested_hid_interval_us=%u scope=userland_dispatch_only_no_spi_write\n",
+	    (unsigned)P1608_MAG_UNREQUESTED_INTERVAL_US);
 	CFRelease(one);
 	CFRelease(proximity);
 	sensor_rates_changed();
@@ -1910,12 +1913,18 @@ sensors_thread(void *arg)
 				    s.v[2] * k, 0), 20);
 			}
 			break;
-		case HAKIOS_SENSOR_MAG:
-			if (sensor.compass != NULL && sensor_due(sensor.compass_made, now_us)) {
+		case HAKIOS_SENSOR_MAG: {
+			static uint64_t p1608_mag_fallback_sent;
+			int64_t mag_us = sensor.compass_made != NULL
+			    ? __atomic_load_n(&sensor.compass_made->interval_us, __ATOMIC_ACQUIRE)
+			    : -1;
+			uint64_t *mag_sent = sensor.compass_made != NULL ? &sensor.compass_made->sent_us : &p1608_mag_fallback_sent;
+			if (sensor.compass != NULL && s9_p1608_mag_due(mag_us, now_us, mag_sent)) {
 				sensor_send(sensor.compass, NULL, IOHIDEventCreateCompassEvent(NULL, s.time, s.v[0] * MAG_UT_PER_COUNT,
 				    s.v[1] * MAG_UT_PER_COUNT, s.v[2] * MAG_UT_PER_COUNT, 0), 21);
 			}
 			break;
+		}
 		case HAKIOS_SENSOR_LIGHT: {
 			uint32_t lux = (uint32_t)(s.v[0] < 0 ? 0 : s.v[0]);
 			uint32_t diff = lux > lux_sent ? lux - lux_sent : lux_sent - lux;

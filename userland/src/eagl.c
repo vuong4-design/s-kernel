@@ -93,6 +93,7 @@
 #include "s9_p122_frame_diag.h" /* P12.2 runtime profile histograms, 60-frame bounded */
 #include "s9_p1279_gl.h"
 #include "s9_p1607_gl_diag.h"
+#include "s9_p1608_opt.h"
 #include "s9_p1543_wake.h"
 #include "s9_p12711_fallback.h"
 #include "s9_g2_bind.h"       /* opt-in g2_bind=1: skip proven redundant native texture binds */
@@ -368,6 +369,7 @@ struct eagl {
 	struct s9_p122_frame_window p122_window;
     struct s9_p1279_gl p1279;
     struct s9_p1607_gl_diag p1607;
+    uint8_t p1608_panfrost_state;           /* 0=unknown, 1=other, 2=OSMesa/Panfrost */
     GLfloat p1607_mat[16];
     uint32_t p1607_mat_meta;
     uint8_t p1607_mat_valid, p1607_upload_src;
@@ -2900,12 +2902,43 @@ p4_frame_observe(struct eagl *e, uint64_t after, unsigned presented,
     e->p4_checked = e->p4_same = e->p4_changed = e->p4_skipped = 0;
 }
 
+static bool
+eagl_is_panfrost(struct eagl *e)
+{
+	if (e->p1608_panfrost_state == 0) {
+		const char *renderer = (const char *)glGetString(GL_RENDERER);
+		bool is_pan = strcmp(hakios_gl_library(), "Mesa, off-screen (OSMesa)") == 0 &&
+		    renderer != NULL && strstr(renderer, "Panfrost") != NULL;
+		e->p1608_panfrost_state = is_pan ? 2u : 1u;
+		if (is_pan) {
+			static unsigned p1608_said;
+			if (!__atomic_exchange_n(&p1608_said, 1u, __ATOMIC_RELAXED)) {
+				say("p1608-gl: panfrost_coalesce_flush=1 panfrost_skip_freedreno_fence=%d sync_mode=%d\n",
+				    !s9_p1608_should_emit_fence(sync_frames, true) ? 1 : 0, sync_frames);
+			}
+		}
+	}
+	return e->p1608_panfrost_state == 2u;
+}
+
+static bool
+eagl_has_drawn_mirror(const struct eagl *e)
+{
+	for (unsigned i = 0; i < e->image_count; i++) {
+		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
 {
 	static unsigned unfollowed;
 	uint64_t before, sync_began, waited, after;
-	unsigned copied = 0, in_place = 0, presented = 0;
+	unsigned copied = 0, in_place = 0, presented = 0, mirror_blitted = 0;
+	bool is_panfrost = eagl_is_panfrost(e);
 	uint32_t p66_target_id=0,p66_target_count=0;
 	uint32_t p612_mirror=0,p612_shared=0,p612_copy=0;
 	uint32_t p612_api_calls=0,p612_api_positive=0,p612_api_zero=0,p612_api_negative=0;
@@ -2929,6 +2962,7 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
 			in_place++;
+			mirror_blitted++;
 			/* the display's surface, shown by the host itself: no copy back (hakios_gl_present) */
 			int present_result=hakios_gl_present(e->gl, IOSurfaceGetID(e->images[i].surface));
 			presented += present_result; /* preserve original return-value semantics */
@@ -2938,7 +2972,9 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
 				else if(present_result==0)p612_api_zero++;
 				else p612_api_negative++;
 			}
-			glFlush();                              /* (also after a glFinish: the copy is new since) */
+			if (!is_panfrost) {
+				glFlush();                          /* (also after a glFinish: the copy is new since) */
+			}
 		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
 			in_place++;
@@ -2954,12 +2990,19 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
 			}
 		}
 	}
+	if (mirror_blitted != 0 && is_panfrost) {
+		uint64_t fbegan = now_us();
+		glFlush();
+		if (!finished) {
+			e->flushing += now_us() - fbegan;
+		}
+	}
 	sync_began = (glstage_on || e->p1543.frame_live) ? now_us() : before;
 	if (in_place != 0 && !finished && pace_frames && presented == in_place && hakios_gl_pace(e->gl)) {
 		e->paced++;             /* every surface of it shown by the host (pace_frames) */
 	} else if (in_place != 0 && !finished && wait_for_frames) {
 		glFinish();             /* the display's driver reads the surface as soon as it is told of it */
-	} else if (in_place != 0 && !finished && sync_frames) {
+	} else if (in_place != 0 && !finished && s9_p1608_should_emit_fence(sync_frames, is_panfrost)) {
 		/*
 		 * The display's driver waits for the last submission that named the surface -- and Mesa's
 		 * freedreno may still hold a batch back after glFlush, to merge it with the next (submit
@@ -5587,16 +5630,17 @@ static void
 my_glFlush(void *context)
 {
 	struct eagl *e = context;
-	uint64_t began;
 
 	EAGL_ENTER(e, 0x2d8);
 	if (eagl_tracing) {
 		eagl_trace("glFlush()\n");
 	}
 	clear_now(e);
-	began = now_us();
-	glFlush();
-	e->flushing += now_us() - began;
+	if (!s9_p1608_should_defer_pre_blit_flush(eagl_is_panfrost(e), eagl_has_drawn_mirror(e))) {
+		uint64_t began = now_us();
+		glFlush();
+		e->flushing += now_us() - began;
+	}
 	frame_end(e, false, S9_P4_GL_FLUSH);
 	EAGL_LEAVE(e, 0x2d8);
 }
@@ -6680,7 +6724,8 @@ install(void)
 			image_bytes_most = image_bytes_most < (16ull << 20) ? 16ull << 20 : image_bytes_most;
 		}
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
-		sync_frames = strstr(arguments, "glsync=0") == NULL;
+		sync_frames = strstr(arguments, "glsync=0") != NULL ? P1608_SYNC_OFF :
+		    strstr(arguments, "glsync=1") != NULL ? P1608_SYNC_FORCE : P1608_SYNC_AUTO;
 		pace_frames = strstr(arguments, "glpace=0") == NULL;
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
