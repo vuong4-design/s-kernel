@@ -125,6 +125,42 @@ class TestP1607TelemetryContract(unittest.TestCase):
         ):
             self.assertIn(tok, mfc_c)
 
+    def test_p1609_audio_dsp_and_sys_diag_contract(self):
+        hdr = read("userland/src/s9_p1609_audio_opt.h")
+        inj = read("userland/src/inject_media.c")
+        bsh = read("userland/build.sh")
+        cpu = read("userland/src/cputop.c")
+        mfc = read("userland/src/mfc_decoder.c")
+        for tok in (
+            "P1609_AU_SUB_SPP2",
+            "P1609_AU_SUB_SPP3",
+            "P1609_AU_SUB_ATSP",
+            "P1609_AU_SUB_LSMG",
+            "P1609_AU_SUB_VOLI",
+            "s9_p1609_should_bypass_speaker_au(",
+            "s9_p1609_is_active_pc_sample(",
+            "s9_p1609_sys_focus(",
+        ):
+            self.assertIn(tok, hdr)
+        for tok in (
+            "#include <AudioToolbox/AudioUnit.h>",
+            '#include "s9_p1609_audio_opt.h"',
+            "p1609-audio-dsp:",
+            "p1609-au:",
+            "p1609_AudioUnitInitialize",
+            "p1609_AudioUnitSetProperty",
+            "p1609_AudioComponentInstanceNew",
+            "p1609_install_au_objc_hooks(",
+            'boot_arg("spkdsp=1")',
+        ):
+            self.assertIn(tok, inj)
+        self.assertIn("-framework AudioToolbox -framework CoreFoundation -framework CoreMedia", bsh)
+        for tok in ('#include "s9_p1609_audio_opt.h"', "s9_p1609_sys_focus(pname)", "p1609-sys:"):
+            self.assertIn(tok, cpu)
+        for tok in ('#include "s9_p1609_audio_opt.h"', "s9_p1609_is_active_pc_sample(", "p1609-media-act:"):
+            self.assertIn(tok, mfc)
+        self.assertNotIn("thread_suspend(", mfc)
+
     def test_kernel_unchanged_from_ci57(self):
         # Verify C2, bus, clocks, voltage, thermal, charger, input, storage, Wi-Fi/BT policies remain identical to CI #57.
         for path in ("xnu/", "socs/", "profiles/"):

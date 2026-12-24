@@ -553,7 +553,7 @@ grep -aq 'p1603-hi-quiet:' obj/libhakios.sb.dylib || { echo 'build.sh: missing P
 		# ... and inside bluetoothd, so that its iAP PTY cannot stop its stack (BT=1, src/inject_bluetoothd.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetoothd.dylib \
 			-o obj/libhakios.bluetoothd.dylib src/inject_bluetoothd.c
-		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
+		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework AudioToolbox -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c src/mfc_decoder.c
 		# the output device of the audio server: a plug-in for CoreAudio's HAL

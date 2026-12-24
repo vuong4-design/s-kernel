@@ -39,6 +39,7 @@
 #include <time.h>
 
 #include "hakios.mfc.h"
+#include "s9_p1609_audio_opt.h"
 
 /* VideoToolbox's and CoreMedia's private functions: looked up, none of them is in the SDK's stubs (hakios_mfc_decoder_register) */
 static CFTypeID (*VTVideoDecoderGetClassID_)(void);
@@ -226,6 +227,43 @@ p1607_media_pc_sample(unsigned mfc_id)
 			if ((size_t)pos >= sizeof(line) - 1) pos = (int)sizeof(line) - 2;
 			line[pos++] = '\n';
 			write(2, line, (size_t)pos);
+		}
+		/* P1609-v1: non-suspending active (non-sleeping) PC/LR scan of mediaserverd threads. */
+		char aline[640];
+		int apos = snprintf(aline, sizeof(aline), "p1609-media-act: id=%u thr=%u", mfc_id, (unsigned)count);
+		unsigned aemit = 0;
+		for (mach_msg_type_number_t i = 0; i < count && aemit < 4u; i++) {
+			if (threads[i] == self) continue;
+			thread_basic_info_data_t info;
+			mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+			if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&info, &n) != KERN_SUCCESS ||
+			    (info.flags & TH_FLAGS_IDLE) || (info.run_state != TH_STATE_RUNNING && info.cpu_usage <= 0)) {
+				continue;
+			}
+			arm_thread_state64_t st;
+			mach_msg_type_number_t ns = ARM_THREAD_STATE64_COUNT;
+			thread_identifier_info_data_t ident;
+			mach_msg_type_number_t ni = THREAD_IDENTIFIER_INFO_COUNT;
+			if (thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ni) != KERN_SUCCESS ||
+			    thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &ns) != KERN_SUCCESS) {
+				continue;
+			}
+			char pc[96], lr[96];
+			p1607_addr_sym(pc, sizeof(pc), (uintptr_t)arm_thread_state64_get_pc(st));
+			if (!s9_p1609_is_active_pc_sample((int)info.run_state, pc)) {
+				continue;
+			}
+			p1607_addr_sym(lr, sizeof(lr), (uintptr_t)arm_thread_state64_get_lr(st));
+			if (apos > 0 && (size_t)apos < sizeof(aline) - 4) {
+				apos += snprintf(aline + apos, sizeof(aline) - (size_t)apos, " a%u=%llu:r%d:u%d:%s/%s",
+				    aemit, (unsigned long long)ident.thread_id, (int)info.run_state, (int)info.cpu_usage, pc, lr);
+				aemit++;
+			}
+		}
+		if (aemit > 0 && apos > 0) {
+			if ((size_t)apos >= sizeof(aline) - 1) apos = (int)sizeof(aline) - 2;
+			aline[apos++] = '\n';
+			write(2, aline, (size_t)apos);
 		}
 	}
 	for (mach_msg_type_number_t i = 0; i < count; i++) {

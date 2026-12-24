@@ -3,6 +3,7 @@
 #include <string.h>
 #include "../../userland/src/s9_p1607_gl_diag.h"
 #include "../../userland/src/s9_p1608_opt.h"
+#include "../../userland/src/s9_p1609_audio_opt.h"
 #include <stdlib.h>
 #include "../../drivers/gpu/mali/hakios.p1608_mali_irq.h"
 #include "../../drivers/media/mfc/hakios.p1608_mfc_copy.h"
@@ -307,6 +308,37 @@ main(void)
 	assert(!p1608_mfc_plane_bulk_ok(0u, 0u, 360u, 0u, 0u, NULL));
 	assert(!p1608_mfc_plane_bulk_ok(0u, 640u, 0u, 640u, 640u, NULL));
 
-	printf("PASS P1607-v2/P1608-v2 GL, sensor, Mali IRQ & MFC bulk copyout unit tests\n");
+	/* P1609-v1: iPhone X speaker-protection AudioUnit bypass & sys/active-PC helpers */
+	assert(s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_SPP2, P1609_AU_MFG_APPLE, true));
+	assert(s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_SPP3, P1609_AU_MFG_APPLE, true));
+	assert(s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_ATSP, P1609_AU_MFG_APPLE, true));
+	assert(s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_LSMG, P1609_AU_MFG_APPLE, true));
+	/* Never bypass software volume, disabled mode (spkdsp=1), wrong type, or non-Apple */
+	assert(!s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_VOLI, P1609_AU_MFG_APPLE, true));
+	assert(!s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_SPP3, P1609_AU_MFG_APPLE, false));
+	assert(!s9_p1609_should_bypass_speaker_au(0x61756d78u /* 'aumx' */, P1609_AU_SUB_SPP3, P1609_AU_MFG_APPLE, true));
+	assert(!s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, P1609_AU_SUB_SPP3, 0x74657374u, true));
+	{
+		char fcc[5];
+		s9_p1609_fourcc_str(P1609_AU_SUB_SPP3, fcc);
+		assert(strcmp(fcc, "spp3") == 0);
+		s9_p1609_fourcc_str(P1609_AU_SUB_VOLI, fcc);
+		assert(strcmp(fcc, "voli") == 0);
+	}
+	assert(s9_p1609_is_active_pc_sample(1, "libsystem_kernel.dylib+0x14b0"));
+	assert(!s9_p1609_is_active_pc_sample(3, "libsystem_kernel.dylib+0x14b0"));
+	assert(!s9_p1609_is_active_pc_sample(3, "libsystem_kernel.dylib+0xf84"));
+	assert(!s9_p1609_is_active_pc_sample(3, "libsystem_kernel.dylib+0x183c"));
+	assert(s9_p1609_is_active_pc_sample(3, "libvDSP.dylib+0x9ffc"));
+	assert(s9_p1609_is_active_pc_sample(3, "MediaToolbox+0x3ec44"));
+	assert(s9_p1609_sys_focus("mediaserverd"));
+	assert(s9_p1609_sys_focus("com.apple.WebKit.GPU"));
+	assert(s9_p1609_sys_focus("com.apple.WebKit.WebContent"));
+	assert(s9_p1609_sys_focus("backboardd"));
+	assert(s9_p1609_sys_focus("MobileSafari"));
+	assert(!s9_p1609_sys_focus("SpringBoard"));
+	assert(!s9_p1609_sys_focus(NULL));
+
+	printf("PASS P1607-v2/P1608-v2/P1609-v1 GL, sensor, Mali IRQ, MFC & AudioDSP unit tests\n");
 	return 0;
 }

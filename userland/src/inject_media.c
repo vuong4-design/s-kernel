@@ -34,6 +34,7 @@
  * CMCapture is not loaded yet when this library is: the methods are replaced when its image
  * arrives.
  */
+#include <AudioToolbox/AudioUnit.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -54,6 +55,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include "p12752_sampler.h"
+#include "s9_p1609_audio_opt.h"
 
 static void
 say(const char *format, ...)
@@ -698,12 +700,211 @@ wait_for_mfc(void *unused)
 	return NULL;
 }
 
+
+/*
+ * P1609-v1: Bypass iPhone X (D22) closed-loop speaker protection AudioUnits
+ * (AUSpeakerProtectionV2/V3 'spp2'/'spp3', AUThermalSpeakerProtection 'atsp',
+ * AULoudspeakerManager 'lsmg') inside mediaserverd while preserving AUVolume
+ * ('voli'), VirtualAudio routing, headphones, mic, haptics, and kernel
+ * hakios.guard.c speaker protection. Reversible via boot-arg spkdsp=1.
+ */
+static bool p1609_spkdsp_bypass_on;
+static bool p1609_in_mediaserverd;
+static pthread_once_t p1609_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t p1609_au_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t p1609_seen_au[32][3];
+static unsigned p1609_seen_n;
+static bool p1609_au_objc_done;
+static IMP p1609_orig_au_alloc;
+static IMP p1609_orig_au_set_bypass;
+
+static void
+p1609_init_flags(void)
+{
+	const char *name = getprogname();
+
+	p1609_in_mediaserverd = (name != NULL && strcmp(name, "mediaserverd") == 0);
+	p1609_spkdsp_bypass_on = p1609_in_mediaserverd && !boot_arg("spkdsp=1");
+}
+
+static void
+p1609_note_au(const char *src, uint32_t type, uint32_t sub, uint32_t mfg, bool bypassed, int rc)
+{
+	bool emit = false;
+
+	pthread_mutex_lock(&p1609_au_lock);
+	bool found = false;
+	for (unsigned i = 0; i < p1609_seen_n; i++) {
+		if (p1609_seen_au[i][0] == type && p1609_seen_au[i][1] == sub && p1609_seen_au[i][2] == mfg) {
+			found = true;
+			break;
+		}
+	}
+	if (!found && p1609_seen_n < 32u) {
+		p1609_seen_au[p1609_seen_n][0] = type;
+		p1609_seen_au[p1609_seen_n][1] = sub;
+		p1609_seen_au[p1609_seen_n][2] = mfg;
+		p1609_seen_n++;
+		emit = true;
+	}
+	pthread_mutex_unlock(&p1609_au_lock);
+	if (emit) {
+		char ts[5], ss[5], ms[5];
+		s9_p1609_fourcc_str(type, ts);
+		s9_p1609_fourcc_str(sub, ss);
+		s9_p1609_fourcc_str(mfg, ms);
+		say("p1609-au: src=%s type=%s sub=%s mfg=%s bypass=%u rc=%d\n",
+		    src, ts, ss, ms, bypassed ? 1u : 0u, rc);
+	}
+}
+
+static bool
+p1609_unit_desc(AudioUnit unit, AudioComponentDescription *out)
+{
+	if (unit == NULL || out == NULL) {
+		return false;
+	}
+	AudioComponent comp = AudioComponentInstanceGetComponent(unit);
+	return comp != NULL && AudioComponentGetDescription(comp, out) == noErr;
+}
+
+static OSStatus
+p1609_AudioComponentInstanceNew(AudioComponent comp, AudioComponentInstance *out)
+{
+	pthread_once(&p1609_once, p1609_init_flags);
+	OSStatus rc = AudioComponentInstanceNew(comp, out);
+	if (rc == noErr && p1609_in_mediaserverd && comp != NULL && out != NULL && *out != NULL) {
+		AudioComponentDescription d;
+		if (AudioComponentGetDescription(comp, &d) == noErr) {
+			bool want = s9_p1609_should_bypass_speaker_au(
+			    d.componentType, d.componentSubType, d.componentManufacturer, p1609_spkdsp_bypass_on);
+			OSStatus brc = 0;
+			if (want) {
+				UInt32 one = 1;
+				brc = AudioUnitSetProperty(*out, kAudioUnitProperty_BypassEffect,
+				    kAudioUnitScope_Global, 0, &one, sizeof(one));
+			}
+			p1609_note_au("new", d.componentType, d.componentSubType, d.componentManufacturer, want, (int)brc);
+		}
+	}
+	return rc;
+}
+
+static OSStatus
+p1609_AudioUnitInitialize(AudioUnit unit)
+{
+	pthread_once(&p1609_once, p1609_init_flags);
+	OSStatus rc = AudioUnitInitialize(unit);
+	if (rc == noErr && p1609_in_mediaserverd && unit != NULL) {
+		AudioComponentDescription d;
+		if (p1609_unit_desc(unit, &d)) {
+			bool want = s9_p1609_should_bypass_speaker_au(
+			    d.componentType, d.componentSubType, d.componentManufacturer, p1609_spkdsp_bypass_on);
+			OSStatus brc = 0;
+			if (want) {
+				UInt32 one = 1;
+				brc = AudioUnitSetProperty(unit, kAudioUnitProperty_BypassEffect,
+				    kAudioUnitScope_Global, 0, &one, sizeof(one));
+			}
+			p1609_note_au("init", d.componentType, d.componentSubType, d.componentManufacturer, want, (int)brc);
+		}
+	}
+	return rc;
+}
+
+static OSStatus
+p1609_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id, AudioUnitScope scope,
+    AudioUnitElement elem, const void *data, UInt32 size)
+{
+	pthread_once(&p1609_once, p1609_init_flags);
+	if (p1609_spkdsp_bypass_on && unit != NULL &&
+	    (id == P1609_AU_PROP_BYPASS || id == P1609_AU_PROP_CLASS || id == P1609_AU_PROP_CLASSDOC)) {
+		AudioComponentDescription d;
+		if (p1609_unit_desc(unit, &d) &&
+		    s9_p1609_should_bypass_speaker_au(d.componentType, d.componentSubType, d.componentManufacturer, true)) {
+			if (id == P1609_AU_PROP_BYPASS && scope == P1609_AU_SCOPE_GLOBAL &&
+			    data != NULL && size == sizeof(UInt32)) {
+				UInt32 one = 1;
+				OSStatus brc = AudioUnitSetProperty(unit, id, scope, elem, &one, sizeof(one));
+				p1609_note_au("setp", d.componentType, d.componentSubType, d.componentManufacturer, true, (int)brc);
+				return brc;
+			}
+			OSStatus rc = AudioUnitSetProperty(unit, id, scope, elem, data, size);
+			UInt32 one = 1;
+			(void)AudioUnitSetProperty(unit, kAudioUnitProperty_BypassEffect,
+			    kAudioUnitScope_Global, 0, &one, sizeof(one));
+			return rc;
+		}
+	}
+	return AudioUnitSetProperty(unit, id, scope, elem, data, size);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement, *original; } p1609_au_interpose[] = {
+	{ (const void *)p1609_AudioComponentInstanceNew, (const void *)AudioComponentInstanceNew },
+	{ (const void *)p1609_AudioUnitInitialize, (const void *)AudioUnitInitialize },
+	{ (const void *)p1609_AudioUnitSetProperty, (const void *)AudioUnitSetProperty },
+};
+
+static BOOL
+p1609_au_objc_alloc(id self, SEL cmd, id *err)
+{
+	BOOL ok = ((BOOL (*)(id, SEL, id *))p1609_orig_au_alloc)(self, cmd, err);
+	if (ok && p1609_in_mediaserverd && self != NULL) {
+		AudioComponentDescription d = ((AudioComponentDescription (*)(id, SEL))objc_msgSend)(
+		    self, sel_registerName("componentDescription"));
+		bool want = s9_p1609_should_bypass_speaker_au(
+		    d.componentType, d.componentSubType, d.componentManufacturer, p1609_spkdsp_bypass_on);
+		if (want && p1609_orig_au_set_bypass != NULL) {
+			((void (*)(id, SEL, BOOL))p1609_orig_au_set_bypass)(self, sel_registerName("setShouldBypassEffect:"), YES);
+		}
+		p1609_note_au("objc", d.componentType, d.componentSubType, d.componentManufacturer, want, 0);
+	}
+	return ok;
+}
+
+static void
+p1609_au_objc_set_bypass(id self, SEL cmd, BOOL bypass)
+{
+	if (p1609_spkdsp_bypass_on && self != NULL) {
+		AudioComponentDescription d = ((AudioComponentDescription (*)(id, SEL))objc_msgSend)(
+		    self, sel_registerName("componentDescription"));
+		if (s9_p1609_should_bypass_speaker_au(d.componentType, d.componentSubType, d.componentManufacturer, true)) {
+			bypass = YES;
+			p1609_note_au("objc_b", d.componentType, d.componentSubType, d.componentManufacturer, true, 0);
+		}
+	}
+	((void (*)(id, SEL, BOOL))p1609_orig_au_set_bypass)(self, cmd, bypass);
+}
+
+static void
+p1609_install_au_objc_hooks(void)
+{
+	if (p1609_au_objc_done || !p1609_in_mediaserverd) {
+		return;
+	}
+	Class cls = objc_getClass("AUAudioUnit");
+	if (cls == NULL) {
+		return;
+	}
+	p1609_au_objc_done = true;
+	Method m_alloc = class_getInstanceMethod(cls, sel_registerName("allocateRenderResourcesAndReturnError:"));
+	Method m_byp = class_getInstanceMethod(cls, sel_registerName("setShouldBypassEffect:"));
+	if (m_byp != NULL) {
+		p1609_orig_au_set_bypass = method_setImplementation(m_byp, (IMP)p1609_au_objc_set_bypass);
+	}
+	if (m_alloc != NULL) {
+		p1609_orig_au_alloc = method_setImplementation(m_alloc, (IMP)p1609_au_objc_alloc);
+	}
+}
+
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
 {
 	/* before anything of the image that was just added runs, and this is the only place in this
 	 * library that is told about a new image at all */
 	keep_metal_from_the_capture_stack();
+	p1609_install_au_objc_hooks();
 	for (size_t i = 0; i < sizeof(replacements) / sizeof(replacements[0]); i++) {
 		struct replacement *r = &replacements[i];
 		Class cls;
@@ -966,6 +1167,10 @@ hakios_media_init(void)
 	}
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	crash_watch();
+	pthread_once(&p1609_once, p1609_init_flags);
+	p1609_install_au_objc_hooks();
+	say("p1609-audio-dsp: bypass_spk_prot=%u targets=spp2,spp3,atsp,lsmg keep_volume=voli guard=kernel_hakios_guard\n",
+	    p1609_spkdsp_bypass_on ? 1u : 0u);
 	p12752_start_sampler(1);
 	metal_left_alone = boot_arg("mediamtl=1");
 	if (metal_left_alone) {

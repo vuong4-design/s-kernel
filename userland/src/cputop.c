@@ -25,6 +25,7 @@
 #include "p1274_user.h"
 #include "p127542_audio.h"
 #include "metalvk/p1564_init.h"
+#include "s9_p1609_audio_opt.h"
 
 /* libproc's, which the iPhoneOS SDK does not declare (XNU's bsd/sys/proc_info.h, libsyscall/wrappers/libproc) */
 #define PROC_ALL_PIDS           1
@@ -535,6 +536,16 @@ main(int argc, char **argv)
                            (unsigned long long)(valid?now[i].sys-prior->sys:0),valid?now[i].sent-prior->sent:0,
                            valid?now[i].received-prior->received:0,valid?now[i].csw-prior->csw:0,
                            valid?now[i].pageins-prior->pageins:0,now[i].threads,now[i].running,valid?1:0);
+                        if(valid && s9_p1609_sys_focus(pname) &&
+                           now[i].mach_calls>=prior->mach_calls && now[i].unix_calls>=prior->unix_calls &&
+                           now[i].faults>=prior->faults && now[i].cow>=prior->cow){
+                            uint64_t sys_us=timebase.denom?(uint64_t)((double)(now[i].sys-prior->sys)*timebase.numer/timebase.denom/1000.0):0ull;
+                            printf("p1609-sys: pid=%d proc=%s mach=%d unix=%d faults=%d cow=%d sent=%d recv=%d csw=%d sys_us=%llu\n",
+                                now[i].pid,pname,now[i].mach_calls-prior->mach_calls,now[i].unix_calls-prior->unix_calls,
+                                now[i].faults-prior->faults,now[i].cow-prior->cow,
+                                now[i].sent-prior->sent,now[i].received-prior->received,
+                                now[i].csw-prior->csw,(unsigned long long)sys_us);
+                        }
                         p141_detailed++;
                     }
                 }
