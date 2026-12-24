@@ -6,21 +6,22 @@
 #include <string.h>
 
 /*
- * P1609-v1: Audio DSP optimization & kernel-sys attribution helpers.
+ * P1609-v3: Audio DSP optimization & kernel-sys attribution helpers.
  *
- * 1. Verified iOS 16.5 (20F66) libAudioDSP.dylib AudioComponentDescription 4CCs:
- *    - 'aufx'/'spp2'/'appl': Apple: AUSpeakerProtectionV2
- *    - 'aufx'/'spp3'/'appl': Apple: AUSpeakerProtectionV3 (CLSPKernel_v5.cpp)
- *    - 'aufx'/'atsp'/'appl': Apple: AUThermalSpeakerProtection
- *    - 'aufx'/'lsmg'/'appl': Apple: AULoudspeakerManager
- *    - 'aufx'/'voli'/'appl': Apple: AUVolume (MUST NOT bypass: software volume)
+ * Verified iOS 16.5 (20F66) libAudioDSP.dylib & AudioToolbox (MEMixerChannel.cpp):
+ *  - Bypass 13 heavy iPhone X (D22) speaker protection & acoustic-modeling AUs:
+ *      'spp2', 'spp3' (CLSPKernel_v5), 'atsp', 'lsmg', 'vben', 'mozs', 'rosh',
+ *      'tmst', 'mstk', 'buzk', 'cfrk', 'cdly', 'nbeq'.
+ *  - MUST NOT bypass volume, gain-ramp, DC-block, haptics, or mic AUs:
+ *      'voli' (AUVolume), 'vrq2' (AUVariableEQV2: receives system volume dB via
+ *      kAUVariableEQV2Param_PreGainDB in MEMixerChannel.cpp), 'plug' (AUEarPlug:
+ *      linear Initial Level dB / Ramp Time mute-attenuator), 'dccb' (AUDCBlocker),
+ *      'fxgn' (AUFixedGain), 'happ' (AUHapticsProtection), 'bem2' (AUBeam2).
  *
- * On Galaxy S9 (starlte), speakers are MAX98512 smart amps protected in-kernel by
- * hakios.guard.c; running iPhone X (D22) closed-loop speaker protection DSP
- * (CLSPKernel_v5) on synthetic zero IV-sense input burns ~13.5% of a CPU core at
- * realtime priority 97. Bypassing only these speaker-protection effect units via
- * kAudioUnitProperty_BypassEffect (21) preserves VirtualAudio speaker routing,
- * AUVolume software volume, headphones, microphone, haptics, and kernel guard.
+ * On Galaxy S9 (starlte), MAX98512 smart amps are protected in-kernel by
+ * hakios.guard.c. Bypassing the 13 D22 acoustic-modeling AUs cut audio_IO CPU
+ * from 13.84% -> 1.11% in CI #65, while CI #65 + binary analysis proved 'vrq2'
+ * and 'plug' carry system volume attenuation with ~0% DSP CPU overhead.
  */
 
 enum {
@@ -31,20 +32,20 @@ enum {
 	P1609_AU_SUB_SPP3      = 0x73707033u, /* 'spp3' AUSpeakerProtectionV3 (CLSPKernel_v5) */
 	P1609_AU_SUB_ATSP      = 0x61747370u, /* 'atsp' AUThermalSpeakerProtection */
 	P1609_AU_SUB_LSMG      = 0x6c736d67u, /* 'lsmg' AULoudspeakerManager */
-	/* P1609-v2: Remaining 11 D22 speaker acoustic-modeling AUs verified in CI #64 */
+	/* P1609-v2/v3: Heavy D22 speaker acoustic-modeling AUs verified in CI #64/#65 */
 	P1609_AU_SUB_VBEN      = 0x7662656eu, /* 'vben' AUVirtualBass */
 	P1609_AU_SUB_MOZS      = 0x6d6f7a73u, /* 'mozs' AUMozartCompressorSingleBand */
 	P1609_AU_SUB_ROSH      = 0x726f7368u, /* 'rosh' AURotationShading */
 	P1609_AU_SUB_TMST      = 0x746d7374u, /* 'tmst' AUToneMeister */
-	P1609_AU_SUB_VRQ2      = 0x76727132u, /* 'vrq2' AUVariableEQV2 */
 	P1609_AU_SUB_MSTK      = 0x6d73746bu, /* 'mstk' AUMeisterStueck */
 	P1609_AU_SUB_BUZK      = 0x62757a6bu, /* 'buzk' AUBuzzKill */
 	P1609_AU_SUB_CFRK      = 0x6366726bu, /* 'cfrk' AUControlFreak */
-	P1609_AU_SUB_PLUG      = 0x706c7567u, /* 'plug' AUEarPlug */
 	P1609_AU_SUB_CDLY      = 0x63646c79u, /* 'cdly' AUChannelSpecificDelay */
 	P1609_AU_SUB_NBEQ      = 0x6e626571u, /* 'nbeq' AUNBandEQ */
-	/* Functional AUs that MUST remain active */
-	P1609_AU_SUB_VOLI      = 0x766f6c69u, /* 'voli' AUVolume (software volume) */
+	/* Functional / volume-control AUs that MUST remain active */
+	P1609_AU_SUB_VOLI      = 0x766f6c69u, /* 'voli' AUVolume */
+	P1609_AU_SUB_VRQ2      = 0x76727132u, /* 'vrq2' AUVariableEQV2 (system volume PreGain dB) */
+	P1609_AU_SUB_PLUG      = 0x706c7567u, /* 'plug' AUEarPlug (linear Initial Level dB / Ramp Time) */
 	P1609_AU_SUB_DCCB      = 0x64636362u, /* 'dccb' AUDCBlocker */
 	P1609_AU_SUB_FXGN      = 0x6678676eu, /* 'fxgn' AUFixedGain */
 	P1609_AU_SUB_HAPP      = 0x68617070u, /* 'happ' AUHapticsProtection */
@@ -73,11 +74,9 @@ s9_p1609_should_bypass_speaker_au(uint32_t type, uint32_t sub_type, uint32_t mfg
 	case P1609_AU_SUB_MOZS:
 	case P1609_AU_SUB_ROSH:
 	case P1609_AU_SUB_TMST:
-	case P1609_AU_SUB_VRQ2:
 	case P1609_AU_SUB_MSTK:
 	case P1609_AU_SUB_BUZK:
 	case P1609_AU_SUB_CFRK:
-	case P1609_AU_SUB_PLUG:
 	case P1609_AU_SUB_CDLY:
 	case P1609_AU_SUB_NBEQ:
 		return true;

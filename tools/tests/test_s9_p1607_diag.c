@@ -308,20 +308,21 @@ main(void)
 	assert(!p1608_mfc_plane_bulk_ok(0u, 0u, 360u, 0u, 0u, NULL));
 	assert(!p1608_mfc_plane_bulk_ok(0u, 640u, 0u, 640u, 640u, NULL));
 
-	/* P1609-v2: iPhone X (D22) 15-unit speaker DSP bypass & kept functional AUs */
+	/* P1609-v3: iPhone X (D22) 13-unit heavy speaker DSP bypass & 7 kept volume/functional AUs */
 	{
 		const uint32_t bypass_subs[] = {
 			P1609_AU_SUB_SPP2, P1609_AU_SUB_SPP3, P1609_AU_SUB_ATSP, P1609_AU_SUB_LSMG,
 			P1609_AU_SUB_VBEN, P1609_AU_SUB_MOZS, P1609_AU_SUB_ROSH, P1609_AU_SUB_TMST,
-			P1609_AU_SUB_VRQ2, P1609_AU_SUB_MSTK, P1609_AU_SUB_BUZK, P1609_AU_SUB_CFRK,
-			P1609_AU_SUB_PLUG, P1609_AU_SUB_CDLY, P1609_AU_SUB_NBEQ,
+			P1609_AU_SUB_MSTK, P1609_AU_SUB_BUZK, P1609_AU_SUB_CFRK, P1609_AU_SUB_CDLY,
+			P1609_AU_SUB_NBEQ,
 		};
 		for (size_t i = 0; i < sizeof(bypass_subs) / sizeof(bypass_subs[0]); i++) {
 			assert(s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, bypass_subs[i], P1609_AU_MFG_APPLE, true));
 			assert(!s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, bypass_subs[i], P1609_AU_MFG_APPLE, false));
 		}
 		const uint32_t keep_subs[] = {
-			P1609_AU_SUB_VOLI, P1609_AU_SUB_DCCB, P1609_AU_SUB_FXGN, P1609_AU_SUB_HAPP, P1609_AU_SUB_BEM2,
+			P1609_AU_SUB_VOLI, P1609_AU_SUB_VRQ2, P1609_AU_SUB_PLUG,
+			P1609_AU_SUB_DCCB, P1609_AU_SUB_FXGN, P1609_AU_SUB_HAPP, P1609_AU_SUB_BEM2,
 		};
 		for (size_t i = 0; i < sizeof(keep_subs) / sizeof(keep_subs[0]); i++) {
 			assert(!s9_p1609_should_bypass_speaker_au(P1609_AU_TYPE_EFFECT, keep_subs[i], P1609_AU_MFG_APPLE, true));
@@ -351,6 +352,6 @@ main(void)
 	assert(!s9_p1609_sys_focus("SpringBoard"));
 	assert(!s9_p1609_sys_focus(NULL));
 
-	printf("PASS P1607-v2/P1608-v2/P1609-v1 GL, sensor, Mali IRQ, MFC & AudioDSP unit tests\n");
+	printf("PASS P1607-v2/P1608-v2/P1609-v3 GL, sensor, Mali IRQ, MFC & AudioDSP unit tests\n");
 	return 0;
 }
