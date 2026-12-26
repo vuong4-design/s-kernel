@@ -233,6 +233,12 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 if [ "$DEVICE" = starlte ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.profiler.dylib locationd SpringBoard runningboardd PosterBoard CollectionsPoster PridePosterExtension EmojiPosterExtension GradientPosterExtension WeatherPoster UnityPosterExtension ExtragalacticPoster cfprefsd aggregated mediaserverd"
+# (P1606: libhakios.anisette, src/inject_anisette.m — donor-backed AuthKit.
+# akd + Preferences only: the Apple ID sign-in path. accountsd/appstored
+# join when the Mescal "Get" path is enabled; adid/absd must stay off
+# while the donor bridge is in use, see sss9 docs/icloud-donor.md.)
+	INJECT="$INJECT
+/redwood/lib/libhakios.anisette.dylib akd Preferences"
 fi
 mkdir -p obj
 
@@ -531,6 +537,9 @@ grep -aq 'p1603-hi-quiet:' obj/libhakios.sb.dylib || { echo 'build.sh: missing P
 			-o obj/libhakios.bluetool.dylib src/inject_bluetool.c
 		# ... and inside locationd, so that its GNSS device is gpsd's, which gnssd serves (src/inject_locationd.c)
 		if [ "$DEVICE" = starlte ]; then
+			$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.anisette.dylib -framework Foundation -lobjc \
+				-o obj/libhakios.anisette.dylib src/inject_anisette.m
+			grep -aq 'mescal relay installed' obj/libhakios.anisette.dylib || { echo "build.sh: missing P1606 anisette witness"; exit 1; }
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.locationd.dylib \
 				-o obj/libhakios.locationd.dylib src/inject_locationd.c src/p1590_location_cache.c
 		else
@@ -897,6 +906,7 @@ grep -aq 'p1603-hi-quiet:' obj/libhakios.sb.dylib || { echo 'build.sh: missing P
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
+	[ -f obj/libhakios.anisette.dylib ] && cp obj/libhakios.anisette.dylib root/lib/
 	[ -f obj/libhakios.locationd.dylib ] && cp obj/libhakios.locationd.dylib root/lib/
 	[ -f obj/libhakios.profiler.dylib ] && cp obj/libhakios.profiler.dylib root/lib/
 	if [ -n "$BT" ]; then
